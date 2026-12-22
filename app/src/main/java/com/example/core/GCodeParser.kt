@@ -34,212 +34,404 @@ class GCodeParser {
         47 to "REWIND", 48 to "OVR_ON", 49 to "OVR_OFF", 98 to "SUB_CALL", 99 to "SUB_RET"
     )
 
+    private val motionMnemonics = setOf("RAPID", "FEED", "ARC_CW", "ARC_CCW")
+
+    data class ParseResult(
+        val commands: List<Command>,
+        val warnings: List<String>,
+        /** For each returned Command index, the 0-based line index in the original G-code text. */
+        val cmdToSourceLine: List<Int>,
+        /** Maps numeric N-label -> label name ("L160") */
+        val nLabels: Map<Int, String>
+    )
+
     fun parse(text: String): Pair<List<Command>, List<String>> {
+        val res = parseDetailed(text)
+        return Pair(res.commands, res.warnings)
+    }
+
+    fun parseDetailed(text: String): ParseResult {
         val commands = mutableListOf<Command>()
         val warnings = mutableListOf<String>()
+        val cmdToSourceLine = mutableListOf<Int>()
+        val nLabels = LinkedHashMap<Int, String>()
 
-        var cx = 0.0
-        var cy = 0.0
-        var cz = 0.0
-        var ca = 0.0
-        var cb = 0.0
-        var cc = 0.0
-        var curFeed = 200.0
-        var spindleOn = false
-        var coolOn = false
-
-        val labelPattern = Pattern.compile("^\\s*N\\s*(\\d+)\\b", Pattern.MULTILINE)
-        val lm = labelPattern.matcher(text)
-        val labels = mutableMapOf<Int, String>()
-        while (lm.find()) {
-            val num = lm.group(1).toInt()
-            labels[num] = "L$num"
+        fun emit(cmd: Command, lineIdx: Int) {
+            commands.add(cmd)
+            cmdToSourceLine.add(lineIdx)
         }
 
         val commentP = Pattern.compile("\\(([^)]*)\\)")
-        val varP = Pattern.compile("^(#\\d+|#<[A-Za-z_]\\w*>)\\s*=\\s*(.+)$")
+        val leadingNP = Pattern.compile("^N\\s*(\\d+)\\s*(.*)$", Pattern.CASE_INSENSITIVE)
+        val leadingOP = Pattern.compile("^O\\s*(\\d+)\\s*(.*)$", Pattern.CASE_INSENSITIVE)
+        val varP = Pattern.compile("^(#\\d+|#<[A-Za-z_]\\w*>|#\\[[^\\]]+\\])\\s*=\\s*(.+)$")
         val addP = Pattern.compile("^\\[\\s*(#\\d+|#<[A-Za-z_]\\w*>)\\s*\\+\\s*(.+?)\\s*\\]$")
-        val ifP = Pattern.compile("^IF\\s*\\[([^\\]]+)\\]\\s*GOTO\\s*(\\d+)\\s*$", Pattern.CASE_INSENSITIVE)
-        val gotoP = Pattern.compile("^GOTO\\s*(\\d+)\\s*$", Pattern.CASE_INSENSITIVE)
+        val ifP = Pattern.compile("^IF\\s*\\[(.*)\\]\\s*GOTO\\s*N?\\s*(\\d+)\\s*$", Pattern.CASE_INSENSITIVE)
+        val gotoP = Pattern.compile("^GOTO\\s*N?\\s*(\\d+)\\s*$", Pattern.CASE_INSENSITIVE)
 
-        for (rawLine in text.lines()) {
+        val lines = text.lines()
+
+        // First pass: collect all N-numbers present anywhere in the file
+        for (rawLine in lines) {
             var line = rawLine.trim()
-            if (line.isEmpty() || line.startsWith("%")) {
-                val cm = commentP.matcher(rawLine)
-                if (cm.find()) {
-                    commands.add(Command("#", emptyMap(), cm.group(1).trim()))
-                }
-                continue
+            val semiIdx = line.indexOf(';')
+            if (semiIdx >= 0) line = line.substring(0, semiIdx).trim()
+            line = commentP.matcher(line).replaceAll("").trim()
+            val nm = leadingNP.matcher(line)
+            if (nm.matches()) {
+                val num = nm.group(1)?.toIntOrNull() ?: continue
+                nLabels[num] = "L$num"
+            }
+        }
+
+        var modalMotion: String? = null
+        var insideSubprogram = false
+        var sawMainEnd = false
+
+        for ((lineIdx, rawLine) in lines.withIndex()) {
+            var line = rawLine.trim()
+            if (line.isEmpty() || line == "%") continue
+            if (line.startsWith("%")) {
+                line = line.removePrefix("%").trim()
+                if (line.isEmpty()) continue
             }
 
+            // Strip trailing ; comment
+            var trailingComment: String? = null
+            val semiIdx = line.indexOf(';')
+            if (semiIdx >= 0) {
+                trailingComment = line.substring(semiIdx + 1).trim()
+                line = line.substring(0, semiIdx).trim()
+            }
+
+            // Extract inline (...) comments
+            val inlineComments = mutableListOf<String>()
             val cm = commentP.matcher(line)
             while (cm.find()) {
-                commands.add(Command("#", emptyMap(), cm.group(1).trim()))
+                val cText = cm.group(1)?.trim().orEmpty()
+                if (cText.isNotEmpty()) inlineComments.add(cText)
             }
-            line = commentP.matcher(line).replaceAll("").trim()
-            if (line.isEmpty()) continue
+            line = commentP.matcher(line).replaceAll(" ").trim()
+            if (!trailingComment.isNullOrEmpty()) inlineComments.add(trailingComment)
 
+            // Handle subprogram header Oxxxx
+            val om = leadingOP.matcher(line)
+            if (om.matches()) {
+                val oNum = om.group(1)?.toIntOrNull() ?: 0
+                if (!sawMainEnd) {
+                    // Add implicit END guard before standalone subprograms if omitted
+                }
+                insideSubprogram = true
+                emit(Command("LABEL", mapOf("name" to "O$oNum")), lineIdx)
+                line = om.group(2)?.trim().orEmpty()
+                if (line.isEmpty()) continue
+            }
+
+            // Strip leading Nxxxx BEFORE checking VAR / IF / GOTO / G / M!
+            val nm = leadingNP.matcher(line)
+            if (nm.matches()) {
+                val nNum = nm.group(1)?.toIntOrNull()
+                if (nNum != null) {
+                    emit(Command("LABEL", mapOf("name" to "L$nNum")), lineIdx)
+                }
+                line = nm.group(2)?.trim().orEmpty()
+                if (line.isEmpty()) {
+                    // Label-only line such as N0160 (LABEL LOOP)
+                    inlineComments.forEach { emit(Command("#", mapOf("text" to it), it), lineIdx) }
+                    continue
+                }
+            }
+
+            // Pure comment line
+            if (line.isEmpty()) {
+                inlineComments.forEach { emit(Command("#", mapOf("text" to it), it), lineIdx) }
+                continue
+            }
+
+            // Variable assignment: #100 = [expr] or #200 = [#200 + 1]
             val vm = varP.matcher(line)
             if (vm.matches()) {
-                val vName = vm.group(1).trim()
-                val rhs = vm.group(2).trim()
+                val vName = vm.group(1)?.trim() ?: "#100"
+                val rhs = vm.group(2)?.trim() ?: "0"
                 val addM = addP.matcher(rhs)
-                if (addM.matches() && addM.group(1) == vName) {
-                    commands.add(Command("VAR_ADD", mapOf("name" to vName, "delta" to addM.group(2).trim())))
+                if (addM.matches() && addM.group(1)?.trim() == vName) {
+                    emit(Command("VAR_ADD", mapOf("name" to vName, "delta" to (addM.group(2)?.trim() ?: "1"))), lineIdx)
                 } else {
-                    commands.add(Command("VAR", mapOf("name" to vName, "value" to rhs)))
+                    emit(Command("VAR", mapOf("name" to vName, "value" to rhs)), lineIdx)
                 }
                 continue
             }
 
+            // Conditional jump: IF [lhs OP rhs] GOTO 160
             val im = ifP.matcher(line)
             if (im.matches()) {
-                val parts = im.group(1).trim().split("\\s+".toRegex())
-                val lhs = parts.getOrNull(0) ?: "#100"
-                val op = parts.getOrNull(1) ?: "EQ"
-                val rhs = parts.getOrNull(2) ?: "0"
-                commands.add(Command("IF", mapOf("lhs" to lhs, "op" to op, "rhs" to rhs, "target" to "L${im.group(2)}")))
+                val condStr = im.group(1)?.trim().orEmpty()
+                val targetNum = im.group(2)?.toIntOrNull() ?: 0
+                val (lhs, op, rhs) = splitCondition(condStr)
+                emit(Command("IF", mapOf("lhs" to lhs, "op" to op, "rhs" to rhs, "target" to "L$targetNum")), lineIdx)
                 continue
             }
 
+            // Unconditional jump: GOTO 160
             val gm = gotoP.matcher(line)
             if (gm.matches()) {
-                commands.add(Command("GOTO", mapOf("target" to "L${gm.group(1)}")))
+                val targetNum = gm.group(1)?.toIntOrNull() ?: 0
+                emit(Command("GOTO", mapOf("target" to "L$targetNum")), lineIdx)
                 continue
             }
 
-            val tokens = line.split("\\s+".toRegex())
+            // Tokenize G-code words preserving [ ... ] expressions with spaces
+            val tokens = tokenizeGCodeWords(line)
             val gcodes = mutableListOf<String>()
-            var mcode: Int? = null
-            var nLabel: Int? = null
+            val mcodes = mutableListOf<Int>()
             var tool: Int? = null
-            val coords = mutableMapOf<Char, Double>()
+            val words = LinkedHashMap<Char, Any>()
 
-            for (tok in tokens) {
-                if (tok.isEmpty()) continue
-                val letter = tok[0].uppercaseChar()
-                val valStr = tok.substring(1)
-                val numVal = valStr.toDoubleOrNull() ?: continue
+            for ((letter, rawVal) in tokens) {
+                val v = rawVal.trim()
+                if (v.isEmpty()) continue
+                val numVal = v.toDoubleOrNull()
                 when (letter) {
-                    'G' -> gcodes.add(valStr)
-                    'M' -> mcode = numVal.toInt()
-                    'N' -> nLabel = numVal.toInt()
-                    'T' -> tool = numVal.toInt()
-                    in 'A'..'Z' -> coords[letter.lowercaseChar()] = numVal
+                    'G' -> gcodes.add(v)
+                    'M' -> if (numVal != null) mcodes.add(numVal.toInt())
+                    'T' -> if (numVal != null) tool = numVal.toInt() else words['t'] = v
+                    'N' -> if (numVal != null) emit(Command("LABEL", mapOf("name" to "L${numVal.toInt()}")), lineIdx)
+                    else -> words[letter.lowercaseChar()] = numVal ?: v
                 }
             }
 
-            if (nLabel != null && nLabel in labels) {
-                commands.add(Command("LABEL", mapOf("name" to labels[nLabel]!!)))
-            }
-
-            if (mcode != null) {
+            // Handle M-codes (tool change, spindle, coolant, subprogram, program end)
+            for (mcode in mcodes) {
                 val mnem = mMap[mcode]
                 when (mnem) {
+                    "TOOL" -> {
+                        val tVal = tool ?: words['t'] ?: 1
+                        emit(Command("TOOL", mapOf("tool" to tVal)), lineIdx)
+                    }
                     "SPIN" -> {
                         if (mcode == 5) {
-                            if (spindleOn) commands.add(Command("SPIN", mapOf("on" to 0, "rpm" to 0, "ccw" to 0)))
-                            spindleOn = false
+                            emit(Command("SPIN", mapOf("on" to 0, "rpm" to 0, "ccw" to 0)), lineIdx)
                         } else {
-                            val rpm = coords['s']?.toInt() ?: 8000
-                            commands.add(Command("SPIN", mapOf("on" to 1, "rpm" to rpm, "ccw" to if (mcode == 4) 1 else 0)))
-                            spindleOn = true
+                            val params = mutableMapOf<String, Any>("on" to 1, "ccw" to if (mcode == 4) 1 else 0)
+                            words['s']?.let { params["rpm"] = it }
+                            emit(Command("SPIN", params), lineIdx)
                         }
                     }
                     "COOL" -> {
                         if (mcode == 9) {
-                            if (coolOn) commands.add(Command("COOL", mapOf("on" to 0, "mist" to 0)))
-                            coolOn = false
+                            emit(Command("COOL", mapOf("on" to 0, "mist" to 0)), lineIdx)
                         } else {
-                            commands.add(Command("COOL", mapOf("on" to 1, "mist" to if (mcode == 7) 1 else 0)))
-                            coolOn = true
+                            emit(Command("COOL", mapOf("on" to 1, "mist" to if (mcode == 7) 1 else 0)), lineIdx)
                         }
                     }
-                    "CLAMP" -> commands.add(Command("CLAMP", mapOf("on" to if (mcode == 10) 1 else 0)))
-                    "STOP" -> commands.add(Command("STOP", mapOf("optional" to if (mcode == 1) 1 else 0)))
-                    "END" -> commands.add(Command("END"))
-                    "SUB_CALL" -> {
-                        val p = coords['p']?.toInt() ?: 1000
-                        val l = coords['l']?.toInt() ?: 1
-                        commands.add(Command("SUB_CALL", mapOf("name" to p.toString(), "repeat" to l)))
+                    "CLAMP" -> emit(Command("CLAMP", mapOf("on" to if (mcode == 10) 1 else 0)), lineIdx)
+                    "STOP" -> emit(Command("STOP", mapOf("optional" to if (mcode == 1) 1 else 0)), lineIdx)
+                    "END" -> {
+                        if (!insideSubprogram) sawMainEnd = true
+                        emit(Command("END"), lineIdx)
                     }
-                    "SUB_RET" -> commands.add(Command("SUB_RET"))
-                    else -> if (mnem != null) commands.add(Command(mnem)) else warnings.add("M$mcode не поддержан")
+                    "SUB_CALL" -> {
+                        val pVal = (words['p'] as? Number)?.toInt() ?: 1000
+                        val lVal = (words['l'] as? Number)?.toInt() ?: 1
+                        emit(Command("SUB_CALL", mapOf("name" to pVal.toString(), "repeat" to lVal)), lineIdx)
+                    }
+                    "SUB_RET" -> emit(Command("SUB_RET"), lineIdx)
+                    else -> if (mnem != null) emit(Command(mnem), lineIdx) else warnings.add("Строка ${lineIdx + 1}: M$mcode не поддержан")
                 }
-                if (mcode == 6 && tool != null) {
-                    commands.add(Command("TOOL", mapOf("tool" to tool)))
-                }
-                continue
             }
 
-            for (g in gcodes) {
-                var key = if (g in gMap) g else g.toDoubleOrNull()?.toInt()?.toString()
+            // Standalone T without M6
+            if (tool != null && 6 !in mcodes) {
+                emit(Command("TOOL", mapOf("tool" to tool)), lineIdx)
+            }
+
+            // Check for G53 machine coordinate override paired with G0
+            val hasG53 = gcodes.any { it == "53" || it == "53.0" }
+            val filteredG = if (hasG53) gcodes.filterNot { it == "0" || it == "00" || it == "0.0" } else gcodes
+
+            // Handle explicit G-codes
+            var emittedMotion = false
+            for (g in filteredG) {
+                val key = if (g in gMap) g else g.toDoubleOrNull()?.toInt()?.toString()
                 if (key == null || key !in gMap) {
-                    warnings.add("G$g не поддержан")
+                    warnings.add("Строка ${lineIdx + 1}: G$g не поддержан")
                     continue
                 }
                 val mnem = gMap[key] ?: continue
+                if (mnem in motionMnemonics) {
+                    modalMotion = mnem
+                    emittedMotion = true
+                }
                 when (mnem) {
                     "RAPID", "FEED" -> {
-                        val x = coords['x'] ?: cx
-                        val y = coords['y'] ?: cy
-                        val z = coords['z'] ?: cz
-                        val a = coords['a'] ?: ca
-                        val b = coords['b'] ?: cb
-                        val c = coords['c'] ?: cc
-                        if (mnem == "FEED") {
-                            val f = coords['f'] ?: curFeed
-                            commands.add(Command("FEED", mapOf("x" to x, "y" to y, "z" to z, "a" to a, "b" to b, "c" to c, "f" to f)))
-                        } else {
-                            commands.add(Command("RAPID", mapOf("x" to x, "y" to y, "z" to z, "a" to a, "b" to b, "c" to c)))
+                        val params = LinkedHashMap<String, Any>()
+                        for (axis in listOf('x', 'y', 'z', 'a', 'b', 'c')) {
+                            words[axis]?.let { params[axis.toString()] = it }
                         }
-                        cx = x; cy = y; cz = z; ca = a; cb = b; cc = c
-                        coords['f']?.let { curFeed = it }
+                        if (mnem == "FEED") words['f']?.let { params["f"] = it }
+                        if (params.isNotEmpty()) emit(Command(mnem, params), lineIdx)
                     }
                     "ARC_CW", "ARC_CCW" -> {
-                        val x = coords['x'] ?: cx
-                        val y = coords['y'] ?: cy
-                        val z = coords['z'] ?: cz
-                        val ccx = cx + (coords['i'] ?: 0.0)
-                        val ccy = cy + (coords['j'] ?: 0.0)
-                        val f = coords['f'] ?: curFeed
-                        commands.add(Command(mnem, mapOf("x" to x, "y" to y, "z" to z, "cx" to ccx, "cy" to ccy, "f" to f)))
-                        cx = x; cy = y; cz = z
+                        val params = LinkedHashMap<String, Any>()
+                        for (axis in listOf('x', 'y', 'z', 'i', 'j', 'k', 'r', 'f')) {
+                            words[axis]?.let { params[axis.toString()] = it }
+                        }
+                        emit(Command(mnem, params), lineIdx)
                     }
                     "DWELL" -> {
-                        val pMs = coords['p'] ?: 0.0
-                        commands.add(Command("DWELL", mapOf("sec" to pMs / 1000.0)))
+                        // Mach3 default G4 P is in seconds
+                        val pSec = words['p'] ?: 0.0
+                        emit(Command("DWELL", mapOf("sec" to pSec)), lineIdx)
                     }
                     "WCS" -> {
-                        commands.add(Command("WCS", mapOf("num" to key.toInt())))
+                        emit(Command("WCS", mapOf("num" to key.toInt())), lineIdx)
+                    }
+                    "MACHINE", "G92SET", "LOCAL_OFF", "SCALE_ON" -> {
+                        val params = LinkedHashMap<String, Any>()
+                        for (axis in listOf('x', 'y', 'z')) {
+                            words[axis]?.let { params[axis.toString()] = it }
+                        }
+                        emit(Command(mnem, params), lineIdx)
+                    }
+                    "G10" -> {
+                        val params = LinkedHashMap<String, Any>()
+                        words['l']?.let { params["l"] = it }
+                        words['p']?.let { params["p"] = it }
+                        for (axis in listOf('x', 'y', 'z')) {
+                            words[axis]?.let { params[axis.toString()] = it }
+                        }
+                        emit(Command("G10", params), lineIdx)
+                    }
+                    "ROT_ON" -> {
+                        val params = LinkedHashMap<String, Any>()
+                        words['x']?.let { params["x"] = it }
+                        words['y']?.let { params["y"] = it }
+                        words['r']?.let { params["angle"] = it }
+                        emit(Command("ROT_ON", params), lineIdx)
+                    }
+                    "CUTCOMP_L", "CUTCOMP_R" -> {
+                        val params = LinkedHashMap<String, Any>()
+                        words['d']?.let { params["d"] = it }
+                        emit(Command(mnem, params), lineIdx)
+                    }
+                    "TOOLCOMP_P", "TOOLCOMP_M" -> {
+                        val params = LinkedHashMap<String, Any>()
+                        words['h']?.let { params["h"] = it }
+                        words['z']?.let { params["z"] = it }
+                        emit(Command(mnem, params), lineIdx)
                     }
                     "DRILL", "PECK", "CHIP", "BORE", "THREAD_R", "BORE_STD", "BORE_SPINDLE", "BORE_BACK", "BORE_MANUAL", "BORE_FINE" -> {
-                        val d = mutableMapOf<String, Any>(
-                            "x" to (coords['x'] ?: cx),
-                            "y" to (coords['y'] ?: cy),
-                            "z" to (coords['z'] ?: -5.0),
-                            "r" to (coords['r'] ?: 1.0),
-                            "f" to (coords['f'] ?: 60.0)
-                        )
-                        if (mnem in listOf("PECK", "CHIP")) d["q"] = coords['q'] ?: 1.0
-                        if (mnem in listOf("BORE", "THREAD_R", "BORE_MANUAL", "BORE_FINE")) d["p"] = (coords['p'] ?: 0.0) / 1000.0
-                        commands.add(Command(mnem, d))
-                        cz = 5.0
+                        val params = LinkedHashMap<String, Any>()
+                        for (k in listOf('x', 'y', 'z', 'r', 'f', 'q', 'p')) {
+                            words[k]?.let { params[k.toString()] = it }
+                        }
+                        emit(Command(mnem, params), lineIdx)
                     }
                     "POCKET_CW", "POCKET_CCW" -> {
-                        commands.add(Command(mnem, mapOf(
-                            "i" to (coords['i'] ?: 10.0),
-                            "j" to (coords['j'] ?: 10.0),
-                            "z" to (coords['z'] ?: -2.0),
-                            "f" to (coords['f'] ?: 200.0)
-                        )))
+                        val params = LinkedHashMap<String, Any>()
+                        for (k in listOf('i', 'j', 'z', 'f')) {
+                            words[k]?.let { params[k.toString()] = it }
+                        }
+                        emit(Command(mnem, params), lineIdx)
                     }
-                    else -> {
-                        commands.add(Command(mnem))
+                    "PROBE" -> {
+                        val params = LinkedHashMap<String, Any>()
+                        for (k in listOf('x', 'y', 'z', 'f')) {
+                            words[k]?.let { params[k.toString()] = it }
+                        }
+                        emit(Command("PROBE", params), lineIdx)
                     }
+                    else -> emit(Command(mnem), lineIdx)
+                }
+            }
+
+            // Modal motion continuation (e.g., line with only "X20.0" or "Y[#200*#102]" after G1)
+            if (!emittedMotion && gcodes.isEmpty() && mcodes.isEmpty() && modalMotion != null) {
+                val hasAxis = words.keys.any { it in setOf('x', 'y', 'z', 'a', 'b', 'c', 'i', 'j', 'k', 'r', 'f') }
+                if (hasAxis) {
+                    val params = LinkedHashMap<String, Any>()
+                    val keys = if (modalMotion == "ARC_CW" || modalMotion == "ARC_CCW") {
+                        listOf('x', 'y', 'z', 'i', 'j', 'k', 'r', 'f')
+                    } else {
+                        listOf('x', 'y', 'z', 'a', 'b', 'c', 'f')
+                    }
+                    for (k in keys) {
+                        words[k]?.let { params[k.toString()] = it }
+                    }
+                    if (params.isNotEmpty()) emit(Command(modalMotion, params), lineIdx)
                 }
             }
         }
-        return Pair(commands, warnings)
+
+        return ParseResult(commands, warnings, cmdToSourceLine, nLabels)
+    }
+
+    /**
+     * Splits a Mach3 condition like `#200 LT #103` or `[#200 * #102] LE #101`
+     * into (lhs, op, rhs) without breaking on spaces inside brackets.
+     */
+    private fun splitCondition(cond: String): Triple<String, String, String> {
+        var depth = 0
+        val upper = cond.uppercase(Locale.ROOT)
+        val ops = listOf("EQ", "NE", "GT", "LT", "GE", "LE")
+        var i = 0
+        while (i < cond.length) {
+            when (cond[i]) {
+                '[' -> depth++
+                ']' -> depth = (depth - 1).coerceAtLeast(0)
+                else -> if (depth == 0) {
+                    for (op in ops) {
+                        if (i + op.length <= cond.length && upper.substring(i, i + op.length) == op) {
+                            val beforeOk = i == 0 || !cond[i - 1].isLetterOrDigit()
+                            val afterOk = i + op.length == cond.length || !cond[i + op.length].isLetterOrDigit()
+                            if (beforeOk && afterOk) {
+                                val lhs = cond.substring(0, i).trim()
+                                val rhs = cond.substring(i + op.length).trim()
+                                return Triple(lhs, op, rhs)
+                            }
+                        }
+                    }
+                }
+            }
+            i++
+        }
+        return Triple(cond.trim(), "NE", "0")
+    }
+
+    /**
+     * Tokenizes a G-code line into (LETTER, VALUE) pairs while keeping bracketed
+     * Mach3 expressions intact (e.g. `Y[#200 * #102]` -> Pair('Y', "[#200 * #102]")).
+     */
+    private fun tokenizeGCodeWords(line: String): List<Pair<Char, String>> {
+        val out = mutableListOf<Pair<Char, String>>()
+        var i = 0
+        val len = line.length
+        while (i < len) {
+            while (i < len && line[i].isWhitespace()) i++
+            if (i >= len) break
+            val letter = line[i].uppercaseChar()
+            if (letter !in 'A'..'Z') {
+                i++
+                continue
+            }
+            i++
+            while (i < len && line[i].isWhitespace()) i++
+            val valStart = i
+            var depth = 0
+            while (i < len) {
+                val c = line[i]
+                when {
+                    c == '[' -> { depth++; i++ }
+                    c == ']' -> { depth = (depth - 1).coerceAtLeast(0); i++ }
+                    depth == 0 && (c.isWhitespace() || c.uppercaseChar() in 'A'..'Z') -> break
+                    else -> i++
+                }
+            }
+            val rawVal = line.substring(valStart, i).trim()
+            if (rawVal.isNotEmpty()) {
+                out.add(Pair(letter, rawVal))
+            }
+        }
+        return out
     }
 }

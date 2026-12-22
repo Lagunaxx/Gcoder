@@ -3,6 +3,7 @@ package com.example.core
 import com.example.model.Command
 import com.example.model.FunctionDef
 import com.example.model.Tool
+import com.example.model.UserVar
 import java.util.Locale
 
 class GCodeGenerator(
@@ -11,7 +12,8 @@ class GCodeGenerator(
     val unrollLoops: Boolean = false,
     functionsList: List<FunctionDef> = emptyList(),
     val preamble: List<Command> = emptyList(),
-    val postamble: List<Command> = emptyList()
+    val postamble: List<Command> = emptyList(),
+    val userVarDefs: List<UserVar> = emptyList()
 ) {
     val tools = toolsList.associateBy { it.number }
     var currentTool: Tool? = null
@@ -19,19 +21,103 @@ class GCodeGenerator(
     val warnings = mutableListOf<String>()
     val glineToCmd = mutableMapOf<Int, Int>()
     val cmdToGLines = mutableMapOf<Int, MutableList<Int>>()
+    val varMap = LinkedHashMap<String, Int>()
+    val labelToN = LinkedHashMap<String, Int>()
 
     private var fml = FormulaEval(variables)
+    private var curVarMap: Map<String, Int> = emptyMap()
+    private var curLocalAliases: Map<String, String> = emptyMap()
+    private var curLiveVars: MutableMap<String, Double> = mutableMapOf()
+    private var hasIfOrGoto = false
 
     private fun n(v: Any?): Double = fml.resolveNumber(v)
     private fun i(v: Any?): Int = Math.round(n(v)).toInt()
 
-    private fun emitLine(out: MutableList<String>, ref: IntArray, text: String, cmdIndex: Int) {
-        out.add("N%04d %s".format(Locale.US, ref[0], text))
+    private fun hasParam(p: Map<String, Any>, key: String): Boolean {
+        val v = p[key] ?: return false
+        return v.toString().trim().isNotEmpty()
+    }
+
+    /** Formats a numeric or formula value for G-code respecting parametric vs unrolled mode. */
+    private fun fmtVal(raw: Any?, numericFormat: String = "%.3f"): String {
+        return if (unrollLoops) {
+            numericFormat.format(Locale.US, n(raw))
+        } else {
+            FormulaEval.toMach3Expr(
+                raw = raw,
+                varMap = curVarMap,
+                env = curLiveVars,
+                numericAxisFormat = numericFormat,
+                localAliases = curLocalAliases
+            )
+        }
+    }
+
+    /** Formats a variable/expression value (without trailing .000 zeros for literals). */
+    private fun fmtExpr(raw: Any?): String {
+        return if (unrollLoops) {
+            FormulaEval.formatCleanNumber(n(raw))
+        } else {
+            FormulaEval.toMach3Expr(
+                raw = raw,
+                varMap = curVarMap,
+                env = curLiveVars,
+                numericAxisFormat = null,
+                localAliases = curLocalAliases
+            )
+        }
+    }
+
+    private fun resolveVarAddress(rawName: String): String {
+        val t = rawName.trim()
+        if (t.matches(Regex("^#\\d+$"))) return t
+        curLocalAliases[t]?.let { return it }
+        curVarMap[t]?.let { return "#$it" }
+        val hashName = Regex("^#<([A-Za-z_]\\w*)>$").matchEntire(t)?.groupValues?.get(1)
+        if (hashName != null) {
+            curLocalAliases[hashName]?.let { return it }
+            curVarMap[hashName]?.let { return "#$it" }
+        }
+        return t
+    }
+
+    private fun emitLine(out: MutableList<String>, ref: IntArray, text: String, cmdIndex: Int): Int {
+        val seq = ref[0]
+        out.add("N%04d %s".format(Locale.US, seq, text))
         if (cmdIndex >= 0) {
             val lineIdx = out.size - 1
             cmdToGLines.getOrPut(cmdIndex) { mutableListOf() }.add(lineIdx)
         }
         ref[0] += 10
+        return seq
+    }
+
+    private fun resolveLabelPlaceholders(
+        lines: MutableList<String>,
+        scopeLabels: Map<String, Int>,
+        scopeName: String
+    ) {
+        val tokenRe = Regex("@@LABEL:([^@]+)@@")
+        for (idx in lines.indices) {
+            val line = lines[idx]
+            if (!line.contains("@@LABEL:")) continue
+            val replaced = tokenRe.replace(line) { m ->
+                val targetName = m.groupValues[1]
+                val resolvedN = scopeLabels[targetName]
+                if (resolvedN != null) {
+                    resolvedN.toString()
+                } else {
+                    val msg = if (scopeName.isEmpty()) {
+                        "Метка '$targetName' не найдена"
+                    } else {
+                        "В функции $scopeName метка '$targetName' не найдена"
+                    }
+                    if (msg !in warnings) warnings.add(msg)
+                    "0 (ERROR: $targetName NOT FOUND)"
+                }
+            }
+            lines[idx] = replaced
+        }
     }
 
     fun generate(commands: List<Command>): List<String> {
@@ -39,107 +125,270 @@ class GCodeGenerator(
         warnings.clear()
         glineToCmd.clear()
         cmdToGLines.clear()
+        varMap.clear()
+        labelToN.clear()
+        hasIfOrGoto = false
+
         for (idx in commands.indices) {
             cmdToGLines[idx] = mutableListOf()
         }
 
-        val liveVars = variables.toMutableMap()
-        fml = FormulaEval(liveVars)
+        // Build complete named UserVar list
+        val effectiveUserVars = if (userVarDefs.isNotEmpty()) {
+            userVarDefs
+        } else {
+            variables.map { (k, v) -> UserVar(k, FormulaEval.formatCleanNumber(v)) }
+        }
 
-        val out = mutableListOf("%", "(generated by Mach3 G-Code Editor for Android)")
-        val labels = mutableMapOf<String, Int>()
-        for ((idx, c) in commands.withIndex()) {
-            if (c.mnemonic == "LABEL") {
-                val lname = c.params["name"]?.toString() ?: "L?"
-                labels[lname] = (idx + 1) * 10
+        // Collect all named vars referenced in VAR / VAR_ADD / IF as well
+        val extraNames = mutableSetOf<String>()
+        fun collectNamed(c: Command) {
+            if (c.mnemonic == "VAR" || c.mnemonic == "VAR_ADD") {
+                val nm = c.params["name"]?.toString()?.trim().orEmpty()
+                if (nm.isNotEmpty() && !nm.startsWith("#")) extraNames.add(nm)
             }
+        }
+        preamble.forEach(::collectNamed)
+        commands.forEach(::collectNamed)
+        postamble.forEach(::collectNamed)
+
+        val allocated = FormulaEval.allocateMach3VarMap(
+            userVars = effectiveUserVars,
+            commands = preamble + commands + postamble,
+            functions = functions.values.toList(),
+            extraNames = extraNames
+        )
+        varMap.putAll(allocated)
+        curVarMap = varMap
+
+        curLiveVars = variables.toMutableMap()
+        // Seed #nnn keys for named vars into live env as well
+        for ((name, num) in varMap) {
+            variables[name]?.let { curLiveVars["#$num"] = it }
+        }
+        fml = FormulaEval(curLiveVars)
+
+        val out = mutableListOf(
+            "%",
+            "(generated by Mach3 G-Code Editor for Android)"
+        )
+
+        // Document variable mapping in header comment
+        val namedMappings = varMap.entries.filter { !it.key.startsWith("#") }
+        if (!unrollLoops && namedMappings.isNotEmpty()) {
+            val mapStr = namedMappings.joinToString(", ") { "#${it.value}=${it.key}" }
+            out.add("(Var map: $mapStr)")
         }
 
         val ref = intArrayOf(10)
-        val state = doubleArrayOf(0.0, 0.0, 0.0) // cx, cy, cz
+        val state = doubleArrayOf(0.0, 0.0, 0.0) // modal x, y, z
         val subPrograms = mutableMapOf<Int, List<String>>()
         var nextSubNum = 9000
         var curCmdIdx = -1
+        var callCounter = 0
 
-        fun emit(cmd: Command) {
+        val mainLabels = LinkedHashMap<String, Int>()
+
+        fun emitCommand(
+            cmd: Command,
+            targetOut: MutableList<String>,
+            targetRef: IntArray,
+            scopeLabels: MutableMap<String, Int>,
+            labelPrefix: String,
+            cmdIdx: Int,
+            allowSubprograms: Boolean
+        ) {
             val m = cmd.mnemonic
             val p = cmd.params
-            val idx = curCmdIdx
 
             when (m) {
                 "#" -> {
-                    val txt = p["text"]?.toString() ?: cmd.raw
-                    out.add("($txt)")
-                    if (idx >= 0) cmdToGLines.getOrPut(idx) { mutableListOf() }.add(out.size - 1)
+                    val txt = (p["text"]?.toString()?.takeIf { it.isNotEmpty() } ?: cmd.raw).trim()
+                    targetOut.add("($txt)")
+                    if (cmdIdx >= 0) {
+                        cmdToGLines.getOrPut(cmdIdx) { mutableListOf() }.add(targetOut.size - 1)
+                    }
+                    return
+                }
+                "LABEL" -> {
+                    val lname = p["name"]?.toString()?.trim().orEmpty()
+                    if (lname.isEmpty()) return
+                    val seq = emitLine(targetOut, targetRef, "(LABEL $labelPrefix$lname)", cmdIdx)
+                    if (scopeLabels.containsKey(lname)) {
+                        warnings.add("Повторяющаяся метка '$lname' (переопределена на N%04d)".format(Locale.US, seq))
+                    }
+                    scopeLabels[lname] = seq
+                    if (labelPrefix.isEmpty()) {
+                        labelToN[lname] = seq
+                    }
+                    return
+                }
+                "IF" -> {
+                    hasIfOrGoto = true
+                    val tgt = p["target"]?.toString()?.trim().orEmpty()
+                    val opRaw = p["op"]?.toString()?.uppercase(Locale.ROOT)?.trim() ?: "EQ"
+                    val op = if (opRaw in setOf("EQ", "NE", "GT", "LT", "GE", "LE")) opRaw else "EQ"
+                    val lhsRaw = p["lhs"]?.toString()?.trim() ?: "#100"
+                    val rhsRaw = p["rhs"] ?: "0"
+                    val lhsStr = fmtExpr(lhsRaw)
+                    val rhsStr = fmtExpr(rhsRaw)
+                    emitLine(targetOut, targetRef, "IF [$lhsStr $op $rhsStr] GOTO @@LABEL:$tgt@@", cmdIdx)
+                    return
+                }
+                "GOTO" -> {
+                    hasIfOrGoto = true
+                    val tgt = p["target"]?.toString()?.trim().orEmpty()
+                    emitLine(targetOut, targetRef, "GOTO @@LABEL:$tgt@@", cmdIdx)
+                    return
+                }
+                "VAR" -> {
+                    val rawName = p["name"]?.toString()?.trim() ?: "#100"
+                    val addr = resolveVarAddress(rawName)
+                    val rhsRaw = p["value"] ?: "0"
+                    val rhsExpr = fmtExpr(rhsRaw)
+                    if (!unrollLoops) {
+                        val comment = if (rawName != addr) " ($rawName)" else ""
+                        emitLine(targetOut, targetRef, "$addr = $rhsExpr$comment", cmdIdx)
+                    }
+                    val v = n(rhsRaw)
+                    curLiveVars[rawName] = v
+                    curLiveVars[addr] = v
+                    fml.vars = curLiveVars
+                    return
+                }
+                "VAR_ADD" -> {
+                    val rawName = p["name"]?.toString()?.trim() ?: "#100"
+                    val addr = resolveVarAddress(rawName)
+                    val deltaRaw = p["delta"] ?: "1"
+                    val deltaExpr = fmtExpr(deltaRaw)
+                    if (!unrollLoops) {
+                        emitLine(targetOut, targetRef, "$addr = [$addr + $deltaExpr]", cmdIdx)
+                    }
+                    val d = n(deltaRaw)
+                    val updated = (curLiveVars[addr] ?: curLiveVars[rawName] ?: 0.0) + d
+                    curLiveVars[rawName] = updated
+                    curLiveVars[addr] = updated
+                    fml.vars = curLiveVars
                     return
                 }
                 "CALL_FUNC" -> {
-                    val fnName = p["name"]?.toString() ?: ""
-                    val mode = p["mode"]?.toString()?.lowercase(Locale.ROOT) ?: "inline"
+                    val fnName = p["name"]?.toString()?.trim().orEmpty()
+                    val mode = if (allowSubprograms) {
+                        p["mode"]?.toString()?.lowercase(Locale.ROOT) ?: "inline"
+                    } else {
+                        "inline"
+                    }
                     val fn = functions[fnName]
                     if (fn == null) {
-                        out.add("(CALL_FUNC $fnName: NOT FOUND)")
-                        if (idx >= 0) cmdToGLines.getOrPut(idx) { mutableListOf() }.add(out.size - 1)
+                        targetOut.add("(CALL_FUNC $fnName: NOT FOUND)")
+                        if (cmdIdx >= 0) cmdToGLines.getOrPut(cmdIdx) { mutableListOf() }.add(targetOut.size - 1)
                         warnings.add("CALL_FUNC: функция $fnName не найдена")
                         return
                     }
 
-                    val fnParams = mutableMapOf<String, Any>()
+                    callCounter++
+                    val callId = callCounter
+                    val fnParams = LinkedHashMap<String, Any>()
                     for (prm in fn.params) {
                         val pkey = "p_${prm.name}"
                         fnParams[prm.name] = p[pkey] ?: prm.defaultVal
                     }
 
-                    if (mode == "m98") {
-                        val num = nextSubNum++
-                        val subLines = mutableListOf("O$num (function: $fnName)")
-                        val subRef = intArrayOf(num * 100)
-
-                        for (prm in fn.params) {
-                            val v = n(fnParams[prm.name])
-                            val full = "#FN_${fn.name}_${prm.name}"
-                            subLines.add("N%04d %s = %s".format(Locale.US, subRef[0], full, v.toString()))
-                            subRef[0] += 10
-                            subLines.add("N%04d #%s = %s".format(Locale.US, subRef[0], prm.name, v.toString()))
-                            subRef[0] += 10
-                            liveVars[full] = v
-                            liveVars["#" + prm.name] = v
-                            liveVars[prm.name] = v
-                        }
-                        fml.vars = liveVars
-
-                        emitBody(fn, fnParams, subLines, subRef, state)
-                        subLines.add("N%04d M99".format(Locale.US, subRef[0]))
-                        subPrograms[num] = subLines
-                        emitLine(out, ref, "M98 P$num", idx)
-                    } else {
-                        emitLine(out, ref, "(CALL_FUNC $fnName inline begin)", idx)
-                        emitBody(fn, fnParams, out, ref, state)
-                        emitLine(out, ref, "(CALL_FUNC $fnName inline end)", idx)
+                    // Allocate dedicated local parameter addresses in #300..#399 range
+                    // or use local aliases pointing to #500+ to avoid collisions
+                    val savedAliases = curLocalAliases
+                    val savedVars = curLiveVars.toMap()
+                    val newAliases = curLocalAliases.toMutableMap()
+                    var localAddr = 1
+                    fun nextLocalAddr(): String {
+                        val used = varMap.values.toSet()
+                        while (localAddr in used) localAddr++
+                        val s = "#$localAddr"
+                        localAddr++
+                        return s
                     }
+
+                    if (mode == "m98") {
+                        val subNum = nextSubNum++
+                        val subLines = mutableListOf("O%04d (function: %s)".format(Locale.US, subNum, fnName))
+                        val subRef = intArrayOf(10)
+                        val subLabels = LinkedHashMap<String, Int>()
+
+                        // Pass arguments right before M98 call so caller vars are in scope
+                        for (prm in fn.params) {
+                            val addr = nextLocalAddr()
+                            val expr = fmtExpr(fnParams[prm.name])
+                            emitLine(targetOut, targetRef, "$addr = $expr (${fnName}.${prm.name})", cmdIdx)
+                            newAliases[prm.name] = addr
+                            newAliases["#${prm.name}"] = addr
+                            val v = n(fnParams[prm.name])
+                            curLiveVars[addr] = v
+                            curLiveVars[prm.name] = v
+                            curLiveVars["#${prm.name}"] = v
+                        }
+                        emitLine(targetOut, targetRef, "M98 P%04d".format(Locale.US, subNum), cmdIdx)
+
+                        curLocalAliases = newAliases
+                        fml.vars = curLiveVars
+                        for (bc in fn.body) {
+                            emitCommand(bc, subLines, subRef, subLabels, "${fnName}_", -1, allowSubprograms = false)
+                        }
+                        emitLine(subLines, subRef, "M99", -1)
+                        resolveLabelPlaceholders(subLines, subLabels, fnName)
+                        subPrograms[subNum] = subLines
+                    } else {
+                        targetOut.add("(CALL_FUNC $fnName inline begin)")
+                        if (cmdIdx >= 0) cmdToGLines.getOrPut(cmdIdx) { mutableListOf() }.add(targetOut.size - 1)
+                        for (prm in fn.params) {
+                            val addr = nextLocalAddr()
+                            val expr = fmtExpr(fnParams[prm.name])
+                            if (!unrollLoops) {
+                                emitLine(targetOut, targetRef, "$addr = $expr (${fnName}.${prm.name})", cmdIdx)
+                            }
+                            newAliases[prm.name] = addr
+                            newAliases["#${prm.name}"] = addr
+                            val v = n(fnParams[prm.name])
+                            curLiveVars[addr] = v
+                            curLiveVars[prm.name] = v
+                            curLiveVars["#${prm.name}"] = v
+                        }
+                        val fnLabels = LinkedHashMap<String, Int>()
+                        curLocalAliases = newAliases
+                        fml.vars = curLiveVars
+                        for (bc in fn.body) {
+                            emitCommand(bc, targetOut, targetRef, fnLabels, "F${callId}_${fnName}_", cmdIdx, allowSubprograms = false)
+                        }
+                        resolveLabelPlaceholders(targetOut, fnLabels, fnName)
+                        targetOut.add("(CALL_FUNC $fnName inline end)")
+                        if (cmdIdx >= 0) cmdToGLines.getOrPut(cmdIdx) { mutableListOf() }.add(targetOut.size - 1)
+                    }
+
+                    curLocalAliases = savedAliases
+                    curLiveVars = savedVars.toMutableMap()
+                    fml.vars = curLiveVars
                     return
                 }
                 "TOOL" -> {
                     val tNum = i(p["tool"] ?: 1)
                     val t = tools[tNum]
                     if (t == null) {
-                        out.add("(TOOL $tNum NOT DEFINED)")
-                        if (idx >= 0) cmdToGLines.getOrPut(idx) { mutableListOf() }.add(out.size - 1)
+                        targetOut.add("(TOOL $tNum NOT DEFINED)")
+                        if (cmdIdx >= 0) cmdToGLines.getOrPut(cmdIdx) { mutableListOf() }.add(targetOut.size - 1)
                         warnings.add("Инструмент T$tNum не найден в списке")
                     } else {
                         currentTool = t
-                        emitLine(out, ref, "T${t.number} M6 (tool: ${t.name})", idx)
-                        emitLine(out, ref, "S${t.rpm} M3", idx)
+                        emitLine(targetOut, targetRef, "T${t.number} M6 (tool: ${t.name})", cmdIdx)
+                        emitLine(targetOut, targetRef, "S${t.rpm} M3", cmdIdx)
                     }
                     return
                 }
                 "SPIN" -> {
                     if (i(p["on"] ?: 1) != 0) {
-                        val ccw = i(p["ccw"] ?: 0) != 0
-                        val rpm = i(p["rpm"] ?: 8000)
-                        emitLine(out, ref, "S$rpm M${if (ccw) "4" else "3"}", idx)
+                        val ccw = if (hasParam(p, "ccw")) i(p["ccw"]) != 0 else false
+                        val rpm = if (hasParam(p, "rpm")) i(p["rpm"]) else (currentTool?.rpm ?: 8000)
+                        emitLine(targetOut, targetRef, "S$rpm M${if (ccw) "4" else "3"}", cmdIdx)
                     } else {
-                        emitLine(out, ref, "M5", idx)
+                        emitLine(targetOut, targetRef, "M5", cmdIdx)
                     }
                     return
                 }
@@ -147,56 +396,100 @@ class GCodeGenerator(
                     val on = i(p["on"] ?: 1) != 0
                     val mist = i(p["mist"] ?: 0) != 0
                     val code = if (on) (if (mist) "M7" else "M8") else "M9"
-                    emitLine(out, ref, code, idx)
+                    emitLine(targetOut, targetRef, code, cmdIdx)
                     return
                 }
                 "CLAMP" -> {
                     val on = i(p["on"] ?: 1) != 0
-                    emitLine(out, ref, if (on) "M10" else "M11", idx)
+                    emitLine(targetOut, targetRef, if (on) "M10" else "M11", cmdIdx)
                     return
                 }
                 "RAPID" -> {
-                    val x = n(p["x"] ?: state[0])
-                    val y = n(p["y"] ?: state[1])
-                    val z = n(p["z"] ?: state[2])
-                    val sb = StringBuilder("G0 X%.3f Y%.3f Z%.3f".format(Locale.US, x, y, z))
-                    for (axis in listOf("a", "b", "c")) {
-                        if (axis in p) sb.append(" %s%.3f".format(Locale.US, axis.uppercase(), n(p[axis])))
+                    val sb = StringBuilder("G0")
+                    var anyAxis = false
+                    for ((axis, stateIdx) in listOf("x" to 0, "y" to 1, "z" to 2)) {
+                        if (hasParam(p, axis)) {
+                            sb.append(" ${axis.uppercase(Locale.US)}${fmtVal(p[axis])}")
+                            state[stateIdx] = n(p[axis])
+                            anyAxis = true
+                        }
                     }
-                    emitLine(out, ref, sb.toString(), idx)
-                    state[0] = x; state[1] = y; state[2] = z
+                    for (axis in listOf("a", "b", "c")) {
+                        if (hasParam(p, axis)) {
+                            sb.append(" ${axis.uppercase(Locale.US)}${fmtVal(p[axis])}")
+                            anyAxis = true
+                        }
+                    }
+                    if (!anyAxis) {
+                        warnings.add("RAPID (G0): не указана ни одна ось")
+                        targetOut.add("(RAPID без осей пропущен)")
+                        if (cmdIdx >= 0) cmdToGLines.getOrPut(cmdIdx) { mutableListOf() }.add(targetOut.size - 1)
+                        return
+                    }
+                    emitLine(targetOut, targetRef, sb.toString(), cmdIdx)
                     return
                 }
                 "FEED" -> {
-                    val x = n(p["x"] ?: state[0])
-                    val y = n(p["y"] ?: state[1])
-                    val z = n(p["z"] ?: state[2])
-                    val f = n(p["f"] ?: (currentTool?.feed ?: 200.0))
-                    val sb = StringBuilder("G1 X%.3f Y%.3f Z%.3f".format(Locale.US, x, y, z))
-                    for (axis in listOf("a", "b", "c")) {
-                        if (axis in p) sb.append(" %s%.3f".format(Locale.US, axis.uppercase(), n(p[axis])))
+                    val sb = StringBuilder("G1")
+                    var anyWord = false
+                    for ((axis, stateIdx) in listOf("x" to 0, "y" to 1, "z" to 2)) {
+                        if (hasParam(p, axis)) {
+                            sb.append(" ${axis.uppercase(Locale.US)}${fmtVal(p[axis])}")
+                            state[stateIdx] = n(p[axis])
+                            anyWord = true
+                        }
                     }
-                    sb.append(" F%.1f".format(Locale.US, f))
-                    emitLine(out, ref, sb.toString(), idx)
-                    state[0] = x; state[1] = y; state[2] = z
+                    for (axis in listOf("a", "b", "c")) {
+                        if (hasParam(p, axis)) {
+                            sb.append(" ${axis.uppercase(Locale.US)}${fmtVal(p[axis])}")
+                            anyWord = true
+                        }
+                    }
+                    if (hasParam(p, "f")) {
+                        sb.append(" F${fmtVal(p["f"], "%.1f")}")
+                        anyWord = true
+                    }
+                    if (!anyWord) {
+                        warnings.add("FEED (G1): не указана ни одна ось или подача")
+                        targetOut.add("(FEED без осей пропущен)")
+                        if (cmdIdx >= 0) cmdToGLines.getOrPut(cmdIdx) { mutableListOf() }.add(targetOut.size - 1)
+                        return
+                    }
+                    emitLine(targetOut, targetRef, sb.toString(), cmdIdx)
                     return
                 }
                 "ARC_CW", "ARC_CCW" -> {
                     val g = if (m == "ARC_CW") "G2" else "G3"
-                    val x = n(p["x"] ?: state[0])
-                    val y = n(p["y"] ?: state[1])
-                    val z = n(p["z"] ?: state[2])
-                    val ccx = n(p["cx"] ?: state[0])
-                    val ccy = n(p["cy"] ?: state[1])
-                    val f = n(p["f"] ?: (currentTool?.feed ?: 200.0))
-                    val iOffset = ccx - state[0]
-                    val jOffset = ccy - state[1]
-                    emitLine(out, ref, "$g X%.3f Y%.3f Z%.3f I%.3f J%.3f F%.1f".format(Locale.US, x, y, z, iOffset, jOffset, f), idx)
-                    state[0] = x; state[1] = y; state[2] = z
+                    val sb = StringBuilder(g)
+                    val curX = state[0]
+                    val curY = state[1]
+                    for ((axis, stateIdx) in listOf("x" to 0, "y" to 1, "z" to 2)) {
+                        if (hasParam(p, axis)) {
+                            sb.append(" ${axis.uppercase(Locale.US)}${fmtVal(p[axis])}")
+                            state[stateIdx] = n(p[axis])
+                        }
+                    }
+                    if (hasParam(p, "cx") || hasParam(p, "cy")) {
+                        val iVal = if (hasParam(p, "cx")) {
+                            if (unrollLoops) "%.3f".format(Locale.US, n(p["cx"]) - curX)
+                            else "[${fmtExpr(p["cx"])} - ${FormulaEval.formatCleanNumber(curX)}]"
+                        } else "0.000"
+                        val jVal = if (hasParam(p, "cy")) {
+                            if (unrollLoops) "%.3f".format(Locale.US, n(p["cy"]) - curY)
+                            else "[${fmtExpr(p["cy"])} - ${FormulaEval.formatCleanNumber(curY)}]"
+                        } else "0.000"
+                        sb.append(" I$iVal J$jVal")
+                    }
+                    if (hasParam(p, "i")) sb.append(" I${fmtVal(p["i"])}")
+                    if (hasParam(p, "j")) sb.append(" J${fmtVal(p["j"])}")
+                    if (hasParam(p, "f")) {
+                        sb.append(" F${fmtVal(p["f"], "%.1f")}")
+                    }
+                    emitLine(targetOut, targetRef, sb.toString(), cmdIdx)
                     return
                 }
                 "DWELL" -> {
-                    emitLine(out, ref, "G4 P%.3f".format(Locale.US, n(p["sec"] ?: 1.0)), idx)
+                    emitLine(targetOut, targetRef, "G4 P${fmtVal(p["sec"] ?: 1.0)}", cmdIdx)
                     return
                 }
                 "DRILL", "PECK", "CHIP", "BORE", "THREAD_R", "BORE_STD", "BORE_SPINDLE", "BORE_BACK", "BORE_MANUAL", "BORE_FINE" -> {
@@ -213,138 +506,142 @@ class GCodeGenerator(
                         "BORE_FINE" -> "G89"
                         else -> "G81"
                     }
-                    val x = n(p["x"] ?: state[0])
-                    val y = n(p["y"] ?: state[1])
-                    val z = n(p["z"] ?: -5.0)
-                    val f = n(p["f"] ?: 60.0)
-                    val r = n(p["r"] ?: 1.0)
-                    emitLine(out, ref, "G0 X%.3f Y%.3f".format(Locale.US, x, y), idx)
-                    emitLine(out, ref, "G0 Z%.3f".format(Locale.US, r), idx)
-                    var extra = " R%.3f".format(Locale.US, r)
-                    if (m in listOf("PECK", "CHIP")) {
-                        extra += " Q%.3f".format(Locale.US, n(p["q"] ?: 1.0))
+                    val posSb = StringBuilder("G0")
+                    var hasXY = false
+                    if (hasParam(p, "x")) {
+                        posSb.append(" X${fmtVal(p["x"])}")
+                        state[0] = n(p["x"])
+                        hasXY = true
                     }
-                    if (m in listOf("BORE", "THREAD_R", "BORE_MANUAL", "BORE_FINE")) {
-                        extra += " P%.3f".format(Locale.US, n(p["p"] ?: 0.0))
+                    if (hasParam(p, "y")) {
+                        posSb.append(" Y${fmtVal(p["y"])}")
+                        state[1] = n(p["y"])
+                        hasXY = true
                     }
-                    emitLine(out, ref, "$g Z%.3f%s F%.1f".format(Locale.US, z, extra, f), idx)
-                    emitLine(out, ref, "G80", idx)
-                    emitLine(out, ref, "G0 Z5.000", idx)
-                    state[0] = x; state[1] = y; state[2] = 5.0
+                    if (hasXY) {
+                        emitLine(targetOut, targetRef, posSb.toString(), cmdIdx)
+                    }
+                    val rVal = if (hasParam(p, "r")) p["r"] else 1.0
+                    emitLine(targetOut, targetRef, "G0 Z${fmtVal(rVal)}", cmdIdx)
+
+                    val cycleSb = StringBuilder("$g Z${fmtVal(p["z"] ?: -5.0)} R${fmtVal(rVal)}")
+                    if (m in listOf("PECK", "CHIP") && hasParam(p, "q")) {
+                        cycleSb.append(" Q${fmtVal(p["q"])}")
+                    }
+                    if (m in listOf("BORE", "THREAD_R", "BORE_MANUAL", "BORE_FINE") && hasParam(p, "p")) {
+                        cycleSb.append(" P${fmtVal(p["p"])}")
+                    }
+                    if (hasParam(p, "f")) {
+                        cycleSb.append(" F${fmtVal(p["f"], "%.1f")}")
+                    }
+                    emitLine(targetOut, targetRef, cycleSb.toString(), cmdIdx)
+                    emitLine(targetOut, targetRef, "G80", cmdIdx)
+                    emitLine(targetOut, targetRef, "G0 Z5.000", cmdIdx)
+                    state[2] = 5.0
                     return
                 }
                 "CANCEL" -> {
-                    emitLine(out, ref, "G80", idx)
+                    emitLine(targetOut, targetRef, "G80", cmdIdx)
                     return
                 }
                 "POCKET_CW", "POCKET_CCW" -> {
                     val g = if (m == "POCKET_CW") "G12" else "G13"
-                    val iVal = n(p["i"] ?: 10.0)
-                    val jVal = n(p["j"] ?: 10.0)
-                    val z = n(p["z"] ?: -2.0)
-                    val f = n(p["f"] ?: 200.0)
-                    emitLine(out, ref, "$g I%.3f J%.3f Z%.3f F%.1f".format(Locale.US, iVal, jVal, z, f), idx)
+                    val sb = StringBuilder("$g I${fmtVal(p["i"] ?: 10.0)} J${fmtVal(p["j"] ?: 10.0)} Z${fmtVal(p["z"] ?: -2.0)}")
+                    if (hasParam(p, "f")) sb.append(" F${fmtVal(p["f"], "%.1f")}")
+                    emitLine(targetOut, targetRef, sb.toString(), cmdIdx)
                     return
                 }
                 "PROBE" -> {
-                    val x = n(p["x"] ?: state[0])
-                    val y = n(p["y"] ?: state[1])
-                    val z = n(p["z"] ?: state[2])
-                    val f = n(p["f"] ?: 100.0)
-                    emitLine(out, ref, "G31 X%.3f Y%.3f Z%.3f F%.1f".format(Locale.US, x, y, z, f), idx)
+                    val sb = StringBuilder("G31")
+                    for ((axis, stateIdx) in listOf("x" to 0, "y" to 1, "z" to 2)) {
+                        if (hasParam(p, axis)) {
+                            sb.append(" ${axis.uppercase(Locale.US)}${fmtVal(p[axis])}")
+                            state[stateIdx] = n(p[axis])
+                        }
+                    }
+                    if (hasParam(p, "f")) sb.append(" F${fmtVal(p["f"], "%.1f")}")
+                    emitLine(targetOut, targetRef, sb.toString(), cmdIdx)
                     return
                 }
                 "WCS" -> {
                     val num = i(p["num"] ?: 54)
                     if (num in 54..59) {
-                        emitLine(out, ref, "G$num", idx)
+                        emitLine(targetOut, targetRef, "G$num", cmdIdx)
                     }
                     return
                 }
                 "G10" -> {
-                    val l = i(p["l"] ?: 2)
-                    val pp = i(p["p"] ?: 1)
-                    val x = n(p["x"] ?: 0.0)
-                    val y = n(p["y"] ?: 0.0)
-                    val z = n(p["z"] ?: 0.0)
-                    emitLine(out, ref, "G10 L$l P$pp X%.3f Y%.3f Z%.3f".format(Locale.US, x, y, z), idx)
+                    val sb = StringBuilder("G10 L${i(p["l"] ?: 2)} P${i(p["p"] ?: 1)}")
+                    for (axis in listOf("x", "y", "z")) {
+                        if (hasParam(p, axis)) sb.append(" ${axis.uppercase(Locale.US)}${fmtVal(p[axis])}")
+                    }
+                    emitLine(targetOut, targetRef, sb.toString(), cmdIdx)
                     return
                 }
                 "MACHINE" -> {
-                    val x = n(p["x"] ?: state[0])
-                    val y = n(p["y"] ?: state[1])
-                    val z = n(p["z"] ?: state[2])
-                    emitLine(out, ref, "G53 G0 X%.3f Y%.3f Z%.3f".format(Locale.US, x, y, z), idx)
-                    state[0] = x; state[1] = y; state[2] = z
+                    val sb = StringBuilder("G53 G0")
+                    for ((axis, stateIdx) in listOf("x" to 0, "y" to 1, "z" to 2)) {
+                        if (hasParam(p, axis)) {
+                            sb.append(" ${axis.uppercase(Locale.US)}${fmtVal(p[axis])}")
+                            state[stateIdx] = n(p[axis])
+                        }
+                    }
+                    emitLine(targetOut, targetRef, sb.toString(), cmdIdx)
                     return
                 }
                 "G92SET" -> {
-                    emitLine(out, ref, "G92 X%.3f Y%.3f Z%.3f".format(Locale.US, n(p["x"] ?: 0), n(p["y"] ?: 0), n(p["z"] ?: 0)), idx)
+                    val sb = StringBuilder("G92")
+                    for (axis in listOf("x", "y", "z")) {
+                        if (hasParam(p, axis)) sb.append(" ${axis.uppercase(Locale.US)}${fmtVal(p[axis])}")
+                    }
+                    emitLine(targetOut, targetRef, sb.toString(), cmdIdx)
                     return
                 }
                 "SCALE_ON" -> {
-                    emitLine(out, ref, "G51 X%.4f Y%.4f Z%.4f".format(Locale.US, n(p["x"] ?: 1), n(p["y"] ?: 1), n(p["z"] ?: 1)), idx)
+                    val sb = StringBuilder("G51")
+                    for (axis in listOf("x", "y", "z")) {
+                        if (hasParam(p, axis)) sb.append(" ${axis.uppercase(Locale.US)}${fmtVal(p[axis], "%.4f")}")
+                    }
+                    emitLine(targetOut, targetRef, sb.toString(), cmdIdx)
                     return
                 }
                 "LOCAL_OFF" -> {
-                    emitLine(out, ref, "G52 X%.3f Y%.3f Z%.3f".format(Locale.US, n(p["x"] ?: 0), n(p["y"] ?: 0), n(p["z"] ?: 0)), idx)
+                    val sb = StringBuilder("G52")
+                    for (axis in listOf("x", "y", "z")) {
+                        if (hasParam(p, axis)) sb.append(" ${axis.uppercase(Locale.US)}${fmtVal(p[axis])}")
+                    }
+                    emitLine(targetOut, targetRef, sb.toString(), cmdIdx)
                     return
                 }
                 "ROT_ON" -> {
-                    emitLine(out, ref, "G68 X%.3f Y%.3f R%.3f".format(Locale.US, n(p["x"] ?: 0), n(p["y"] ?: 0), n(p["angle"] ?: 0)), idx)
+                    val sb = StringBuilder("G68")
+                    if (hasParam(p, "x")) sb.append(" X${fmtVal(p["x"])}")
+                    if (hasParam(p, "y")) sb.append(" Y${fmtVal(p["y"])}")
+                    sb.append(" R${fmtVal(p["angle"] ?: 0.0)}")
+                    emitLine(targetOut, targetRef, sb.toString(), cmdIdx)
                     return
                 }
-                "CUTCOMP_L" -> { emitLine(out, ref, "G41 D${i(p["d"] ?: 1)}", idx); return }
-                "CUTCOMP_R" -> { emitLine(out, ref, "G42 D${i(p["d"] ?: 1)}", idx); return }
-                "TOOLCOMP_P" -> { emitLine(out, ref, "G43 H${i(p["h"] ?: 1)} Z%.3f".format(Locale.US, n(p["z"] ?: 0)), idx); return }
-                "TOOLCOMP_M" -> { emitLine(out, ref, "G44 H${i(p["h"] ?: 1)}", idx); return }
-                "STOP" -> { emitLine(out, ref, "M${if (i(p["optional"] ?: 0) != 0) "1" else "0"}", idx); return }
+                "CUTCOMP_L" -> { emitLine(targetOut, targetRef, "G41 D${i(p["d"] ?: 1)}", cmdIdx); return }
+                "CUTCOMP_R" -> { emitLine(targetOut, targetRef, "G42 D${i(p["d"] ?: 1)}", cmdIdx); return }
+                "TOOLCOMP_P" -> {
+                    val sb = StringBuilder("G43 H${i(p["h"] ?: 1)}")
+                    if (hasParam(p, "z")) sb.append(" Z${fmtVal(p["z"])}")
+                    emitLine(targetOut, targetRef, sb.toString(), cmdIdx)
+                    return
+                }
+                "TOOLCOMP_M" -> { emitLine(targetOut, targetRef, "G44 H${i(p["h"] ?: 1)}", cmdIdx); return }
+                "STOP" -> { emitLine(targetOut, targetRef, "M${if (i(p["optional"] ?: 0) != 0) "1" else "0"}", cmdIdx); return }
                 "END" -> {
-                    emitLine(out, ref, "M5", idx)
-                    emitLine(out, ref, "M9", idx)
-                    emitLine(out, ref, "G0 Z%.3f".format(Locale.US, maxOf(state[2], 5.0)), idx)
-                    emitLine(out, ref, "M30", idx)
+                    emitLine(targetOut, targetRef, "M5", cmdIdx)
+                    emitLine(targetOut, targetRef, "M9", cmdIdx)
+                    emitLine(targetOut, targetRef, "G0 Z%.3f".format(Locale.US, maxOf(state[2], 5.0)), cmdIdx)
+                    emitLine(targetOut, targetRef, "M30", cmdIdx)
                     return
                 }
                 "SUB_CALL" -> {
-                    emitLine(out, ref, "M98 P${i(p["name"] ?: 1000)} L${i(p["repeat"] ?: 1)}", idx)
-                    return
-                }
-                "VAR" -> {
-                    val name = p["name"]?.toString() ?: "#100"
-                    val v = n(p["value"] ?: 0)
-                    emitLine(out, ref, "$name = $v", idx)
-                    liveVars[name] = v
-                    fml.vars = liveVars
-                    return
-                }
-                "VAR_ADD" -> {
-                    val name = p["name"]?.toString() ?: "#100"
-                    val delta = n(p["delta"] ?: 1)
-                    emitLine(out, ref, "$name = [$name + $delta]", idx)
-                    liveVars[name] = (liveVars[name] ?: 0.0) + delta
-                    fml.vars = liveVars
-                    return
-                }
-                "IF" -> {
-                    val tgt = p["target"]?.toString() ?: "L1"
-                    val targetLine = labels[tgt] ?: (ref[0] + 10)
-                    val op = p["op"]?.toString()?.uppercase(Locale.ROOT) ?: "EQ"
-                    val lhs = p["lhs"]?.toString() ?: "#100"
-                    val rhs = n(p["rhs"] ?: 0)
-                    emitLine(out, ref, "IF [$lhs $op $rhs] GOTO $targetLine", idx)
-                    return
-                }
-                "GOTO" -> {
-                    val tgt = p["target"]?.toString() ?: "L1"
-                    val targetLine = labels[tgt] ?: (ref[0] + 10)
-                    emitLine(out, ref, "GOTO $targetLine", idx)
-                    return
-                }
-                "LABEL" -> {
-                    val lname = p["name"]?.toString() ?: ""
-                    out.add("(LABEL $lname -> N%04d)".format(Locale.US, (idx + 1) * 10))
-                    if (idx >= 0) cmdToGLines.getOrPut(idx) { mutableListOf() }.add(out.size - 1)
+                    val subName = i(p["name"] ?: 1000)
+                    val repeat = i(p["repeat"] ?: 1)
+                    emitLine(targetOut, targetRef, "M98 P$subName L$repeat", cmdIdx)
                     return
                 }
             }
@@ -364,47 +661,76 @@ class GCodeGenerator(
                 "SUB_RET" to "M99", "REWIND" to "M47", "OVR_ON" to "M48", "OVR_OFF" to "M49"
             )
             simpleMap[m]?.let { code ->
-                emitLine(out, ref, code, idx)
+                emitLine(targetOut, targetRef, code, cmdIdx)
                 return
             }
 
-            out.add("(unknown $m)")
-            if (idx >= 0) cmdToGLines.getOrPut(idx) { mutableListOf() }.add(out.size - 1)
+            targetOut.add("(unknown $m)")
+            if (cmdIdx >= 0) cmdToGLines.getOrPut(cmdIdx) { mutableListOf() }.add(targetOut.size - 1)
         }
 
-        // Preamble
+        // 1. Preamble
         for (c in preamble) {
             curCmdIdx = -1
-            emit(c)
+            emitCommand(c, out, ref, mainLabels, "", -1, allowSubprograms = true)
         }
 
+        // 2. Emit Mach3 initialization assignments for named variables (in parametric mode)
+        if (!unrollLoops && effectiveUserVars.isNotEmpty()) {
+            val savedVars = curLiveVars.toMap()
+            for (uv in effectiveUserVars) {
+                val name = uv.name.trim()
+                if (name.isEmpty()) continue
+                val addrNum = varMap[name] ?: continue
+                val addr = "#$addrNum"
+                val expr = FormulaEval.toMach3Expr(uv.value, varMap, savedVars)
+                val comment = if (name != addr) " ($name)" else ""
+                emitLine(out, ref, "$addr = $expr$comment", -1)
+            }
+        }
+
+        // 3. Main commands
         if (!unrollLoops) {
             for ((idx, c) in commands.withIndex()) {
                 curCmdIdx = idx
                 try {
-                    emit(c)
+                    emitCommand(c, out, ref, mainLabels, "", idx, allowSubprograms = true)
                 } catch (e: Exception) {
                     warnings.add("${c.mnemonic}: ${e.message}")
                 }
             }
         } else {
-            val interp = ProgramInterp(commands, liveVars, maxSteps = 100000, functions = functions)
+            val interp = ProgramInterp(commands, curLiveVars, maxSteps = 100000, functions = functions)
             interp.run { c, realIdx ->
                 curCmdIdx = realIdx
+                fml.vars = interp.vars
+                curLiveVars = interp.vars
                 try {
-                    emit(c)
+                    emitCommand(c, out, ref, mainLabels, "", realIdx, allowSubprograms = true)
                 } catch (e: Exception) {
                     warnings.add("${c.mnemonic}: ${e.message}")
                 }
             }
         }
 
-        // Postamble
+        // 4. Postamble (skip redundant END/M30 if last command already emitted END)
+        val mainEnded = commands.lastOrNull()?.mnemonic == "END"
         for (c in postamble) {
+            if (mainEnded && (c.mnemonic == "END" || c.mnemonic == "SPIN" || c.mnemonic == "COOL")) {
+                continue
+            }
             curCmdIdx = -1
-            emit(c)
+            emitCommand(c, out, ref, mainLabels, "", -1, allowSubprograms = true)
         }
 
+        // 5. Pass 2: resolve ALL label references to exact N sequence numbers
+        resolveLabelPlaceholders(out, mainLabels, "")
+
+        if (hasIfOrGoto && !unrollLoops) {
+            warnings.add("Примечание Mach3: стандартный Mach3 не поддерживает циклы IF/GOTO напрямую — включите «Развернуть IF/GOTO» перед запуском на станке.")
+        }
+
+        // 6. Subprograms
         if (subPrograms.isNotEmpty()) {
             out.add("(----- subprograms -----)")
             for (key in subPrograms.keys.sorted()) {
@@ -414,6 +740,7 @@ class GCodeGenerator(
 
         out.add("%")
 
+        // Build reverse map G-code line -> pseudocode command index
         glineToCmd.clear()
         for ((cidx, lines) in cmdToGLines) {
             for (li in lines) {
@@ -421,64 +748,5 @@ class GCodeGenerator(
             }
         }
         return out
-    }
-
-    private fun emitBody(fn: FunctionDef, params: Map<String, Any>, target: MutableList<String>, ref: IntArray, state: DoubleArray) {
-        val fnLabels = mutableMapOf<String, Int>()
-        val base = ref[0]
-        for ((i, c) in fn.body.withIndex()) {
-            if (c.mnemonic == "LABEL") {
-                val nm = c.params["name"]?.toString() ?: ""
-                fnLabels[nm] = base + i * 10
-            }
-        }
-        for (prm in fn.params) {
-            val v = n(params[prm.name])
-            val full = "#FN_${fn.name}_${prm.name}"
-            emitLine(target, ref, "$full = $v", -1)
-            emitLine(target, ref, "#${prm.name} = $v", -1)
-        }
-        for (c in fn.body) {
-            val m = c.mnemonic
-            val p = c.params
-            when (m) {
-                "LABEL" -> {
-                    val nm = p["name"]?.toString() ?: ""
-                    emitLine(target, ref, "(LABEL _F${fn.name}_$nm)", -1)
-                }
-                "IF" -> {
-                    val tgt = p["target"]?.toString() ?: ""
-                    val tl = fnLabels[tgt] ?: (ref[0] + 10)
-                    val op = p["op"]?.toString()?.uppercase(Locale.ROOT) ?: "EQ"
-                    val lhs = p["lhs"]?.toString() ?: "#100"
-                    val rhs = n(p["rhs"] ?: 0)
-                    emitLine(target, ref, "IF [$lhs $op $rhs] GOTO $tl", -1)
-                }
-                "GOTO" -> {
-                    val tgt = p["target"]?.toString() ?: ""
-                    val tl = fnLabels[tgt] ?: (ref[0] + 10)
-                    emitLine(target, ref, "GOTO $tl", -1)
-                }
-                "RAPID" -> {
-                    val x = n(p["x"] ?: state[0])
-                    val y = n(p["y"] ?: state[1])
-                    val z = n(p["z"] ?: state[2])
-                    emitLine(target, ref, "G0 X%.3f Y%.3f Z%.3f".format(Locale.US, x, y, z), -1)
-                    state[0] = x; state[1] = y; state[2] = z
-                }
-                "FEED" -> {
-                    val x = n(p["x"] ?: state[0])
-                    val y = n(p["y"] ?: state[1])
-                    val z = n(p["z"] ?: state[2])
-                    val f = n(p["f"] ?: (currentTool?.feed ?: 200.0))
-                    emitLine(target, ref, "G1 X%.3f Y%.3f Z%.3f F%.1f".format(Locale.US, x, y, z, f), -1)
-                    state[0] = x; state[1] = y; state[2] = z
-                }
-                else -> {
-                    // standard emit into target
-                    // ...
-                }
-            }
-        }
     }
 }

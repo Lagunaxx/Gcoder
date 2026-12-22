@@ -19,6 +19,24 @@ data class CommandDef(
 )
 
 object CommandsDef {
+    val OPTIONAL_AXIS_KEYS = setOf("x", "y", "z", "a", "b", "c", "f", "r", "q", "p")
+
+    /**
+     * Parameters that may be left empty in pseudocode so they are omitted from the
+     * generated Mach3 G-code (preserving modal CNC state).
+     */
+    fun isOptionalParam(mnemonic: String, paramName: String): Boolean {
+        return when (mnemonic) {
+            "RAPID", "FEED", "ARC_CW", "ARC_CCW", "PROBE", "MACHINE", "G92SET", "LOCAL_OFF", "SCALE_ON", "G10" ->
+                paramName in setOf("x", "y", "z", "a", "b", "c", "f")
+            "TOOLCOMP_P" -> paramName == "z"
+            "DRILL", "PECK", "CHIP", "BORE" -> paramName in setOf("x", "y", "r", "f")
+            "ROT_ON" -> paramName in setOf("x", "y")
+            "SPIN" -> paramName in setOf("rpm", "ccw")
+            else -> false
+        }
+    }
+
     val GROUPS = mapOf(
         "MOTION" to "Движение (G0–G3, G12, G13, G31)",
         "CANNED" to "Циклы сверления/резьбы (G73, G80–G89)",

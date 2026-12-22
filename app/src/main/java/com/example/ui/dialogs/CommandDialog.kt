@@ -120,10 +120,15 @@ fun CommandDialog(
                             selected = isSelected,
                             onClick = {
                                 selectedMnemonic = def.mnemonic
-                                // populate default params if empty
+                                // Populate default params only for REQUIRED (non-optional) params.
+                                // Optional axes stay empty so they are omitted in generated G-code.
                                 def.params.forEach { p ->
                                     if (!paramValues.containsKey(p.name)) {
-                                        paramValues[p.name] = p.defaultVal.toString()
+                                        paramValues[p.name] = if (CommandsDef.isOptionalParam(def.mnemonic, p.name)) {
+                                            ""
+                                        } else {
+                                            p.defaultVal.toString()
+                                        }
                                     }
                                 }
                             },
@@ -237,7 +242,8 @@ fun CommandDialog(
                         }
                     } else {
                         cmdDef?.params?.forEach { p ->
-                            val curVal = paramValues[p.name] ?: p.defaultVal.toString()
+                            val isOptional = CommandsDef.isOptionalParam(selectedMnemonic, p.name)
+                            val curVal = paramValues[p.name] ?: if (isOptional) "" else p.defaultVal.toString()
                             if (p.type == "op") {
                                 // Dropdown for IF operations
                                 var expandedOp by remember { mutableStateOf(false) }
@@ -246,7 +252,7 @@ fun CommandDialog(
                                     onExpandedChange = { expandedOp = !expandedOp }
                                 ) {
                                     OutlinedTextField(
-                                        value = curVal,
+                                        value = curVal.ifEmpty { "EQ" },
                                         onValueChange = {},
                                         readOnly = true,
                                         label = { Text("Условие сравнения") },
@@ -276,7 +282,23 @@ fun CommandDialog(
                                 OutlinedTextField(
                                     value = curVal,
                                     onValueChange = { paramValues[p.name] = it },
-                                    label = { Text("${p.name} — ${p.description}") },
+                                    label = {
+                                        Text(
+                                            if (isOptional) "${p.name.uppercase()} — ${p.description} (необяз.)"
+                                            else "${p.name} — ${p.description}"
+                                        )
+                                    },
+                                    placeholder = if (isOptional) {
+                                        { Text("пусто — не указывать в G-коде", fontSize = 12.sp, color = Color(0xFF64748B)) }
+                                    } else null,
+                                    trailingIcon = if (isOptional && curVal.isNotEmpty()) {
+                                        {
+                                            IconButton(onClick = { paramValues[p.name] = "" }) {
+                                                Icon(Icons.Default.Clear, contentDescription = "Убрать ось", tint = Color(0xFF94A3B8))
+                                            }
+                                        }
+                                    } else null,
+                                    singleLine = true,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(vertical = 4.dp),
@@ -284,10 +306,18 @@ fun CommandDialog(
                                         focusedTextColor = Color.White,
                                         unfocusedTextColor = Color.White,
                                         focusedBorderColor = Color(0xFF38BDF8),
-                                        unfocusedBorderColor = Color(0xFF475569)
+                                        unfocusedBorderColor = if (isOptional && curVal.isBlank()) Color(0xFF334155) else Color(0xFF475569)
                                     )
                                 )
                             }
+                        }
+                        if (cmdDef?.params?.any { CommandsDef.isOptionalParam(selectedMnemonic, it.name) } == true) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Пустые оси не попадают в G-код (сохраняется предыдущая координата станка).",
+                                color = Color(0xFF38BDF8),
+                                fontSize = 11.sp
+                            )
                         }
                     }
 
@@ -322,14 +352,21 @@ fun CommandDialog(
                                 finalParams["text"] = commentText
                             } else {
                                 cmdDef?.params?.forEach { p ->
-                                    val strVal = paramValues[p.name] ?: p.defaultVal.toString()
+                                    val isOptional = CommandsDef.isOptionalParam(selectedMnemonic, p.name)
+                                    val rawStr = paramValues[p.name]?.trim()
+                                    if (isOptional) {
+                                        // Omit blank optional axis/param completely!
+                                        if (rawStr.isNullOrEmpty()) return@forEach
+                                    }
+                                    val strVal = (rawStr?.takeIf { it.isNotEmpty() } ?: p.defaultVal.toString()).trim()
+                                    val normalizedNum = strVal.replace(',', '.')
                                     when (p.type) {
                                         "int" -> {
-                                            val num = strVal.toIntOrNull()
+                                            val num = normalizedNum.toIntOrNull()
                                             finalParams[p.name] = num ?: strVal
                                         }
                                         "float" -> {
-                                            val num = strVal.toDoubleOrNull()
+                                            val num = normalizedNum.toDoubleOrNull()
                                             finalParams[p.name] = num ?: strVal
                                         }
                                         else -> finalParams[p.name] = strVal
@@ -337,7 +374,7 @@ fun CommandDialog(
                                 }
                                 if (selectedMnemonic == "CALL_FUNC") {
                                     paramValues.forEach { (k, v) ->
-                                        finalParams[k] = v
+                                        if (v.isNotBlank()) finalParams[k] = v.trim()
                                     }
                                 }
                             }

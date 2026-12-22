@@ -65,12 +65,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val evaluatedVars = MutableStateFlow<Map<String, Double>>(emptyMap())
     val heightMap = MutableStateFlow<com.example.sim.HeightMap?>(null)
 
+    // Translation state (no auto-translation during editing)
+    val isGCodeOutdated = MutableStateFlow(false)
+    val translationWarnings = MutableStateFlow<List<String>>(emptyList())
+    val varAddressMap = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val labelToNMap = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val highlightedGLineIndices = MutableStateFlow<Set<Int>>(emptySet())
+    val lastTranslateTimestamp = MutableStateFlow(0L)
+
     // Selection & Playback
     val selectedCommandIndex = MutableStateFlow(0)
     val currentStepIndex = MutableStateFlow(0)
     val isPlaying = MutableStateFlow(false)
     val speedMultiplier = MutableStateFlow(1.0f)
 
+    private var lastGlineToCmd: Map<Int, Int> = emptyMap()
+    private var lastCmdToGLines: Map<Int, List<Int>> = emptyMap()
     private var fullHeightMap: com.example.sim.HeightMap? = null
     private var playbackJob: Job? = null
 
@@ -78,76 +88,145 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         loadDemoProject()
     }
 
-    fun recalculate() {
-        viewModelScope.launch {
-            val currentVars = variables.value
-            val (env, _) = FormulaEval.buildEnv(currentVars)
-            evaluatedVars.value = env
+    /**
+     * Explicit manual translation: Pseudocode -> Mach3 G-Code -> 3D milling simulation from G-Code.
+     */
+    fun translatePseudocodeToGCode(): Pair<Int, Int> {
+        pausePlayback()
+        val currentVars = variables.value
+        val (env, varErrors) = FormulaEval.buildEnv(currentVars)
+        evaluatedVars.value = env
 
-            val curCommands = commands.value
+        val curCommands = commands.value
+        val curTools = tools.value
+        val curSettings = settings.value
+
+        val warnings = mutableListOf<String>()
+        warnings.addAll(varErrors)
+
+        val generated: List<String> = try {
+            val gen = GCodeGenerator(
+                toolsList = curTools,
+                variables = env,
+                unrollLoops = curSettings.unrollLoops,
+                functionsList = functions.value,
+                preamble = preamble.value,
+                postamble = postamble.value,
+                userVarDefs = currentVars
+            )
+            val lines = gen.generate(curCommands)
+            warnings.addAll(gen.warnings)
+            varAddressMap.value = gen.varMap.toMap()
+            labelToNMap.value = gen.labelToN.toMap()
+            lastGlineToCmd = gen.glineToCmd.toMap()
+            lastCmdToGLines = gen.cmdToGLines.mapValues { it.value.toList() }
+            lines
+        } catch (e: Exception) {
+            warnings.add("Ошибка транслятора: ${e.message}")
+            lastGlineToCmd = emptyMap()
+            lastCmdToGLines = emptyMap()
+            listOf("%", "(Ошибка генератора: ${e.message})", "%")
+        }
+
+        gcodeLines.value = generated
+        translationWarnings.value = warnings
+        isGCodeOutdated.value = false
+        lastTranslateTimestamp.value = System.currentTimeMillis()
+        highlightedGLineIndices.value = lastCmdToGLines[selectedCommandIndex.value]?.toSet() ?: emptySet()
+
+        // Always run 3D milling simulation EXCLUSIVELY from the translated G-code
+        simulateFromCurrentGCode(extraWarnings = warnings)
+        return Pair(generated.size, warnings.size)
+    }
+
+    /**
+     * Simulates 3D milling EXCLUSIVELY by parsing and executing [gcodeLines].
+     * Never reads pseudocode commands directly!
+     */
+    fun simulateFromCurrentGCode(extraWarnings: List<String>? = null) {
+        viewModelScope.launch {
+            val lines = gcodeLines.value
             val curTools = tools.value
             val curSettings = settings.value
-
-            // 1. Generate G-Code
-            try {
-                val gen = GCodeGenerator(
-                    toolsList = curTools,
-                    variables = env,
-                    unrollLoops = curSettings.unrollLoops,
-                    functionsList = functions.value,
-                    preamble = preamble.value,
-                    postamble = postamble.value
-                )
-                gcodeLines.value = gen.generate(curCommands)
-            } catch (e: Exception) {
-                gcodeLines.value = listOf("%", "(Ошибка генератора: ${e.message})", "%")
+            if (lines.isEmpty()) {
+                simulationSegments.value = emptyList()
+                fullHeightMap = null
+                heightMap.value = null
+                collisionIndices.value = emptySet()
+                simulationStats.value = SimulationStats()
+                return@launch
             }
-
-            // 2. Run 3D Simulator
             try {
                 val sim = Simulator(
                     toolsList = curTools,
-                    variables = env,
+                    variables = emptyMap(),
                     stock = stock.value,
-                    settings = curSettings,
-                    functionsList = functions.value,
-                    preamble = preamble.value,
-                    postamble = postamble.value
+                    settings = curSettings
                 )
-                val upto = if (selectedCommandIndex.value in curCommands.indices) {
-                    selectedCommandIndex.value + 1
-                } else {
-                    curCommands.size
-                }
-
-                val result = sim.trace(
-                    commands = curCommands,
-                    upto = upto,
+                val result = sim.traceFromGCode(
+                    gcodeLines = lines,
+                    glineToCmd = lastGlineToCmd,
                     checkCollisions = true,
                     stepLimit = if (curSettings.stepLimit > 0) curSettings.stepLimit else null
                 )
-
                 simulationSegments.value = result.segments
                 simulationBounds.value = result.bounds
                 simulationStats.value = result.stats
-                collisionIndices.value = result.stats.collisions.map { it.cmdIndex }.toSet()
+                collisionIndices.value = result.stats.collisions
+                    .map { it.cmdIndex }
+                    .filter { it >= 0 }
+                    .toSet()
                 fullHeightMap = result.heightMap
                 heightMap.value = result.heightMap
 
-                // sync playback step
+                val mergedWarnings = (extraWarnings ?: translationWarnings.value).toMutableList()
+                for (w in result.gcodeWarnings) {
+                    if (w !in mergedWarnings) mergedWarnings.add(w)
+                }
+                translationWarnings.value = mergedWarnings
+
                 if (currentStepIndex.value >= result.segments.size) {
                     currentStepIndex.value = maxOf(0, result.segments.size - 1)
                 }
             } catch (e: Exception) {
                 simulationSegments.value = emptyList()
+                fullHeightMap = null
                 heightMap.value = null
+                translationWarnings.value = translationWarnings.value + "Ошибка 3D-симуляции G-кода: ${e.message}"
             }
         }
     }
 
+    /** Backwards-compatible alias that triggers G-code simulation without re-translating pseudocode. */
+    fun recalculate() {
+        simulateFromCurrentGCode()
+    }
+
+    fun updateRawGCodeAndSimulate(text: String): Pair<Int, Int> {
+        pausePlayback()
+        val lines = text.lines()
+        gcodeLines.value = lines
+        lastGlineToCmd = emptyMap()
+        lastCmdToGLines = emptyMap()
+        highlightedGLineIndices.value = emptySet()
+        val parseRes = GCodeParser().parseDetailed(text)
+        translationWarnings.value = parseRes.warnings
+        simulateFromCurrentGCode(extraWarnings = parseRes.warnings)
+        return Pair(lines.size, parseRes.warnings.size)
+    }
+
+    private fun markPseudocodeDirty() {
+        isGCodeOutdated.value = true
+    }
+
+    private fun refreshEvaluatedVarsPreview() {
+        val (env, _) = FormulaEval.buildEnv(variables.value)
+        evaluatedVars.value = env
+    }
+
     fun selectCommand(index: Int) {
         selectedCommandIndex.value = index
-        recalculate()
+        highlightedGLineIndices.value = lastCmdToGLines[index]?.toSet() ?: emptySet()
     }
 
     fun addCommand(cmd: Command) {
@@ -157,7 +236,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         list.add(insertAt, cmd)
         commands.value = list
         selectedCommandIndex.value = insertAt
-        recalculate()
+        markPseudocodeDirty()
     }
 
     fun editCommand(index: Int, cmd: Command) {
@@ -165,7 +244,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val list = commands.value.toMutableList()
             list[index] = cmd
             commands.value = list
-            recalculate()
+            markPseudocodeDirty()
         }
     }
 
@@ -175,7 +254,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             list.removeAt(index)
             commands.value = list
             selectedCommandIndex.value = (index - 1).coerceAtLeast(0)
-            recalculate()
+            markPseudocodeDirty()
         }
     }
 
@@ -187,7 +266,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             list.add(target, item)
             commands.value = list
             selectedCommandIndex.value = target
-            recalculate()
+            markPseudocodeDirty()
         }
     }
 
@@ -197,7 +276,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             list.add(index + 1, list[index].copy())
             commands.value = list
             selectedCommandIndex.value = index + 1
-            recalculate()
+            markPseudocodeDirty()
         }
     }
 
@@ -314,58 +393,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateGridSize(sizeMm: Double) {
         val clamped = sizeMm.coerceIn(0.1, 20.0)
         settings.value = settings.value.copy(voxelXy = clamped, autoVoxelXy = false)
-        recalculate()
-        updateHeightMapForStep(currentStepIndex.value)
+        simulateFromCurrentGCode()
     }
 
     fun setSpeed(mult: Float) {
         speedMultiplier.value = mult
     }
 
-    // Tools
+    // Tools (editing marks pseudocode outdated; user triggers translation explicitly)
     fun addTool(tool: Tool) {
         tools.value = tools.value + tool
-        recalculate()
+        markPseudocodeDirty()
     }
 
     fun editTool(tool: Tool) {
         tools.value = tools.value.map { if (it.number == tool.number) tool else it }
-        recalculate()
+        markPseudocodeDirty()
     }
 
     fun deleteTool(tool: Tool) {
         if (tools.value.size > 1) {
             tools.value = tools.value.filter { it.number != tool.number }
-            recalculate()
+            markPseudocodeDirty()
         }
     }
 
-    // Variables
+    // Variables (editing updates preview values only; does NOT auto-translate G-code)
     fun addVariable(v: UserVar) {
         variables.value = variables.value + v
-        recalculate()
+        refreshEvaluatedVarsPreview()
+        markPseudocodeDirty()
     }
 
     fun editVariable(v: UserVar) {
         variables.value = variables.value.map { if (it.name == v.name) v else it }
-        recalculate()
+        refreshEvaluatedVarsPreview()
+        markPseudocodeDirty()
     }
 
     fun deleteVariable(v: UserVar) {
         variables.value = variables.value.filter { it.name != v.name }
-        recalculate()
+        refreshEvaluatedVarsPreview()
+        markPseudocodeDirty()
     }
 
-    // Stock
+    // Stock (re-simulates existing G-code only)
     fun updateStock(st: Stock) {
         stock.value = st
-        recalculate()
+        simulateFromCurrentGCode()
     }
 
     // Settings
     fun updateSettings(st: SimSettings) {
+        val prev = settings.value
         settings.value = st
-        recalculate()
+        if (prev.unrollLoops != st.unrollLoops) {
+            markPseudocodeDirty()
+        } else if (prev.voxelXy != st.voxelXy ||
+            prev.voxelZ != st.voxelZ ||
+            prev.autoVoxelXy != st.autoVoxelXy ||
+            prev.ignoreRapidInMaterial != st.ignoreRapidInMaterial ||
+            prev.stepLimit != st.stepLimit
+        ) {
+            simulateFromCurrentGCode()
+        }
     }
 
     fun insertFunctionCall(fn: FunctionDef) {
@@ -380,10 +471,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun newProject() {
+        pausePlayback()
         commands.value = emptyList()
+        gcodeLines.value = emptyList()
+        simulationSegments.value = emptyList()
+        fullHeightMap = null
+        heightMap.value = null
+        collisionIndices.value = emptySet()
+        translationWarnings.value = emptyList()
+        labelToNMap.value = emptyMap()
+        lastGlineToCmd = emptyMap()
+        lastCmdToGLines = emptyMap()
+        highlightedGLineIndices.value = emptySet()
+        simulationStats.value = SimulationStats()
         selectedCommandIndex.value = 0
         currentStepIndex.value = 0
-        recalculate()
+        isGCodeOutdated.value = false
     }
 
     fun loadDemoProject() {
@@ -401,31 +504,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         stock.value = Stock(
             mode = "box", x = 100.0, y = 120.0, z = 15.0, px = 0.0, py = 0.0, pz = 0.0, color = "#7080B0", visible = true
         )
+        // Clean idiomatic pseudocode with omitted axes (preamble handles G21/G90/G17, postamble handles M5/M9/M30)
         commands.value = listOf(
-            Command("UNITS_MM"),
-            Command("ABS"),
-            Command("SPIN", mapOf("on" to 1, "rpm" to 8000, "ccw" to 0)),
             Command("TOOL", mapOf("tool" to 1)),
-            Command("RAPID", mapOf("x" to 0.0, "y" to 0.0, "z" to 5.0)),
-            Command("#", emptyMap(), "Фрезерование кармана зигзагом"),
+            Command("RAPID", mapOf("z" to 5.0)),
+            Command("#", mapOf("text" to "Фрезерование кармана зигзагом"), "Фрезерование кармана зигзагом"),
             Command("VAR", mapOf("name" to "#200", "value" to "0")),
             Command("LABEL", mapOf("name" to "LOOP")),
-            Command("RAPID", mapOf("x" to 0.0, "y" to "{#200*STEP}", "z" to 5.0)),
-            Command("FEED", mapOf("x" to 0.0, "y" to "{#200*STEP}", "z" to "{DEPTH}", "f" to 150.0)),
-            Command("FEED", mapOf("x" to "{L}", "y" to "{#200*STEP}", "z" to "{DEPTH}", "f" to 150.0)),
-            Command("RAPID", mapOf("x" to "{L}", "y" to "{#200*STEP}", "z" to 5.0)),
+            Command("RAPID", mapOf("x" to 0.0, "y" to "{#200*STEP}")),
+            Command("FEED", mapOf("z" to "{DEPTH}", "f" to 150.0)),
+            Command("FEED", mapOf("x" to "{L}")),
+            Command("RAPID", mapOf("z" to 5.0)),
             Command("VAR_ADD", mapOf("name" to "#200", "delta" to "1")),
             Command("IF", mapOf("lhs" to "#200", "op" to "LT", "rhs" to "{PASS}", "target" to "LOOP")),
-            Command("#", emptyMap(), "Сверление центровочного отверстия"),
-            Command("RAPID", mapOf("x" to "{W/2}", "y" to "{L/2}", "z" to 5.0)),
+            Command("#", mapOf("text" to "Сверление центровочного отверстия"), "Сверление центровочного отверстия"),
             Command("TOOL", mapOf("tool" to 2)),
-            Command("DRILL", mapOf("x" to "{W/2}", "y" to "{L/2}", "z" to -8.0, "f" to 60.0)),
-            Command("RAPID", mapOf("x" to 0.0, "y" to 0.0, "z" to 10.0)),
-            Command("END")
+            Command("DRILL", mapOf("x" to "{W/2}", "y" to "{L/2}", "z" to -8.0, "r" to 1.0, "f" to 60.0)),
+            Command("RAPID", mapOf("x" to 0.0, "y" to 0.0, "z" to 10.0))
         )
         selectedCommandIndex.value = commands.value.size - 1
         currentStepIndex.value = 0
-        recalculate()
+        // Translate once when loading the demo project; afterwards only the Translate button runs it
+        translatePseudocodeToGCode()
     }
 
     // Project Save / Load using JSON in app internal storage
@@ -544,10 +644,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             if (newTools.isNotEmpty()) tools.value = newTools
             variables.value = newVars
+            refreshEvaluatedVarsPreview()
             stock.value = newStock
             commands.value = newCmds
             selectedCommandIndex.value = maxOf(0, newCmds.size - 1)
-            recalculate()
+            markPseudocodeDirty()
             true
         } catch (_: Exception) {
             false
@@ -555,12 +656,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun parseAndLoadGCode(text: String): Pair<Int, Int> {
-        val (cmds, warns) = GCodeParser().parse(text)
-        if (cmds.isNotEmpty()) {
-            commands.value = cmds
-            selectedCommandIndex.value = cmds.size - 1
-            recalculate()
+        pausePlayback()
+        val lines = text.lines()
+        val parseRes = GCodeParser().parseDetailed(text)
+        // Store the exact imported G-code text so 3D simulates strictly from it!
+        gcodeLines.value = lines
+        lastGlineToCmd = emptyMap()
+        lastCmdToGLines = emptyMap()
+        highlightedGLineIndices.value = emptySet()
+        translationWarnings.value = parseRes.warnings
+        if (parseRes.commands.isNotEmpty()) {
+            commands.value = parseRes.commands
+            selectedCommandIndex.value = parseRes.commands.size - 1
         }
-        return Pair(cmds.size, warns.size)
+        isGCodeOutdated.value = false
+        simulateFromCurrentGCode(extraWarnings = parseRes.warnings)
+        return Pair(parseRes.commands.size, parseRes.warnings.size)
     }
 }

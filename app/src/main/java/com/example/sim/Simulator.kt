@@ -1,6 +1,7 @@
 package com.example.sim
 
 import com.example.core.FormulaEval
+import com.example.core.GCodeParser
 import com.example.core.ProgramInterp
 import com.example.model.*
 import kotlin.math.*
@@ -12,26 +13,72 @@ class Simulator(
     val settings: SimSettings = SimSettings(),
     val functionsList: List<FunctionDef> = emptyList(),
     val preamble: List<Command> = emptyList(),
-    val postamble: List<Command> = emptyList()
+    val postamble: List<Command> = emptyList(),
+    private val useDegreesForTrig: Boolean = false
 ) {
     val tools = toolsList.associateBy { it.number }
     val functions = functionsList.associateBy { it.name }
-    private val fml = FormulaEval(variables)
+    private val fml = FormulaEval(variables, useDegreesForTrig = useDegreesForTrig)
 
     private fun n(v: Any?): Double = fml.resolveNumber(v)
+
+    private fun hasParam(p: Map<String, Any>, key: String): Boolean {
+        val v = p[key] ?: return false
+        return v.toString().trim().isNotEmpty()
+    }
 
     data class TraceResult(
         val segments: List<Segment>,
         val bounds: Bounds3D,
         val stats: SimulationStats,
-        val heightMap: HeightMap?
+        val heightMap: HeightMap?,
+        val gcodeWarnings: List<String> = emptyList()
     )
+
+    /**
+     * Parses raw Mach3 G-code text and simulates 3D milling EXCLUSIVELY from that G-code.
+     */
+    fun traceFromGCode(
+        gcodeLines: List<String>,
+        glineToCmd: Map<Int, Int> = emptyMap(),
+        checkCollisions: Boolean = true,
+        stepLimit: Int? = null
+    ): TraceResult {
+        val text = gcodeLines.joinToString("\n")
+        val parseRes = GCodeParser().parseDetailed(text)
+        val gcodeSim = Simulator(
+            toolsList = toolsList,
+            variables = emptyMap(), // G-code MUST define/initialize its own #vars!
+            stock = stock,
+            settings = settings,
+            functionsList = emptyList(),
+            preamble = emptyList(), // G-code already includes preamble & postamble!
+            postamble = emptyList(),
+            useDegreesForTrig = true
+        )
+        return gcodeSim.trace(
+            commands = parseRes.commands,
+            upto = parseRes.commands.size,
+            checkCollisions = checkCollisions,
+            stepLimit = stepLimit,
+            stopOnEnd = true,
+            cmdToGLine = parseRes.cmdToSourceLine,
+            glineToCmd = glineToCmd,
+            gcodeLines = gcodeLines,
+            extraWarnings = parseRes.warnings
+        )
+    }
 
     fun trace(
         commands: List<Command>,
         upto: Int,
         checkCollisions: Boolean = true,
-        stepLimit: Int? = null
+        stepLimit: Int? = null,
+        stopOnEnd: Boolean = false,
+        cmdToGLine: List<Int> = emptyList(),
+        glineToCmd: Map<Int, Int> = emptyMap(),
+        gcodeLines: List<String> = emptyList(),
+        extraWarnings: List<String> = emptyList()
     ): TraceResult {
         var cutLen = 0.0
         var rapidLen = 0.0
@@ -90,21 +137,27 @@ class Simulator(
             )
         }
 
-        fun resolve(px: Double, py: Double, pz: Double): DoubleArray {
+        /**
+         * Resolves a single axis taking into account omitted axes, G90/G91, units, and offsets.
+         * If the axis is omitted from [p], it remains unchanged at pos[axisIdx].
+         */
+        fun resolveAxis(p: Map<String, Any>, key: String, axisIdx: Int): Double {
+            if (!hasParam(p, key)) return pos[axisIdx]
+            val v = n(p[key])
             val off = totalOff()
             return if (incremental) {
-                doubleArrayOf(
-                    pos[0] + px * unitsScale,
-                    pos[1] + py * unitsScale,
-                    pos[2] + pz * unitsScale
-                )
+                pos[axisIdx] + v * unitsScale
             } else {
-                doubleArrayOf(
-                    px * unitsScale + off[0],
-                    py * unitsScale + off[1],
-                    pz * unitsScale + off[2]
-                )
+                v * unitsScale + off[axisIdx]
             }
+        }
+
+        fun resolve(p: Map<String, Any>): DoubleArray {
+            return doubleArrayOf(
+                resolveAxis(p, "x", 0),
+                resolveAxis(p, "y", 1),
+                resolveAxis(p, "z", 2)
+            )
         }
 
         fun checkCollision(seg: Segment) {
@@ -140,7 +193,13 @@ class Simulator(
             seg.collision = true
             seg.collisionReason = reason
             collisionCount++
-            collisions.add(CollisionInfo(seg.cmdIndex, reason, seg.x1, seg.y1, seg.z1))
+            val gLineIdx = if (seg.cmdIndex in cmdToGLine.indices) cmdToGLine[seg.cmdIndex] else -1
+            val mappedPseudoIdx = if (gLineIdx >= 0) (glineToCmd[gLineIdx] ?: seg.cmdIndex) else seg.cmdIndex
+            val rawLine = if (gLineIdx in gcodeLines.indices) gcodeLines[gLineIdx].trim() else ""
+            val nMatch = Regex("^N(\\d+)").find(rawLine)
+            val nLabel = nMatch?.let { "N%04d".format(it.groupValues[1].toInt()) }
+                ?: if (gLineIdx >= 0) "L${gLineIdx + 1}" else ""
+            collisions.add(CollisionInfo(mappedPseudoIdx, reason, seg.x1, seg.y1, seg.z1, gLineIndex = gLineIdx, nLabel = nLabel))
         }
 
         fun applyCut(seg: Segment) {
@@ -187,7 +246,14 @@ class Simulator(
         }
 
         val liveVars = variables.toMutableMap()
-        val interp = ProgramInterp(commands, liveVars, maxSteps = (stepLimit ?: 100000) * 2, functions = functions)
+        val interp = ProgramInterp(
+            commands = commands,
+            initialVars = liveVars,
+            maxSteps = maxOf((stepLimit ?: 100000) * 2, 100000),
+            functions = functions,
+            useDegreesForTrig = useDegreesForTrig,
+            stopOnEnd = stopOnEnd
+        )
 
         fun onCmd(cmd: Command, idx: Int) {
             if (idx >= 0 && idx > upto - 1) return
@@ -217,16 +283,16 @@ class Simulator(
                 "G10" -> {
                     val l = n(p["l"] ?: 2).toInt()
                     if (l == 2 || l == 20) {
-                        wcsOff[0] = n(p["x"] ?: 0)
-                        wcsOff[1] = n(p["y"] ?: 0)
-                        wcsOff[2] = n(p["z"] ?: 0)
+                        if (hasParam(p, "x")) wcsOff[0] = n(p["x"])
+                        if (hasParam(p, "y")) wcsOff[1] = n(p["y"])
+                        if (hasParam(p, "z")) wcsOff[2] = n(p["z"])
                     }
                     return
                 }
                 "G92SET" -> {
-                    g92Off[0] = pos[0] - n(p["x"] ?: 0)
-                    g92Off[1] = pos[1] - n(p["y"] ?: 0)
-                    g92Off[2] = pos[2] - n(p["z"] ?: 0)
+                    if (hasParam(p, "x")) g92Off[0] = pos[0] - n(p["x"])
+                    if (hasParam(p, "y")) g92Off[1] = pos[1] - n(p["y"])
+                    if (hasParam(p, "z")) g92Off[2] = pos[2] - n(p["z"])
                     g92Active = true
                     return
                 }
@@ -236,9 +302,9 @@ class Simulator(
                     return
                 }
                 "LOCAL_OFF" -> {
-                    g52Off[0] = n(p["x"] ?: 0)
-                    g52Off[1] = n(p["y"] ?: 0)
-                    g52Off[2] = n(p["z"] ?: 0)
+                    if (hasParam(p, "x")) g52Off[0] = n(p["x"])
+                    if (hasParam(p, "y")) g52Off[1] = n(p["y"])
+                    if (hasParam(p, "z")) g52Off[2] = n(p["z"])
                     return
                 }
                 "HOME_BASE" -> {
@@ -252,17 +318,22 @@ class Simulator(
             val col = ct?.color ?: "#3399FF"
 
             when (m) {
-                "RAPID", "FEED" -> {
-                    val px = n(p["x"] ?: pos[0])
-                    val py = n(p["y"] ?: pos[1])
-                    val pz = n(p["z"] ?: pos[2])
-                    val npos = resolve(px, py, pz)
+                "RAPID", "FEED", "MACHINE" -> {
+                    val npos = if (m == "MACHINE") {
+                        doubleArrayOf(
+                            if (hasParam(p, "x")) n(p["x"]) * unitsScale else pos[0],
+                            if (hasParam(p, "y")) n(p["y"]) * unitsScale else pos[1],
+                            if (hasParam(p, "z")) n(p["z"]) * unitsScale else pos[2]
+                        )
+                    } else {
+                        resolve(p)
+                    }
                     val nx = npos[0]; val ny = npos[1]; val nz = npos[2]
-                    if ("a" in p) rot[0] = n(p["a"])
-                    if ("b" in p) rot[1] = n(p["b"])
-                    if ("c" in p) rot[2] = n(p["c"])
+                    if (hasParam(p, "a")) rot[0] = n(p["a"])
+                    if (hasParam(p, "b")) rot[1] = n(p["b"])
+                    if (hasParam(p, "c")) rot[2] = n(p["c"])
 
-                    val isRapid = (m == "RAPID")
+                    val isRapid = (m == "RAPID" || m == "MACHINE")
                     val seg = Segment(
                         pos[0], pos[1], pos[2], nx, ny, nz, dia, col,
                         rapid = isRapid, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps
@@ -282,15 +353,20 @@ class Simulator(
                     updateBounds(nx, ny, nz)
                 }
                 "ARC_CW", "ARC_CCW" -> {
-                    val npos = resolve(n(p["x"] ?: pos[0]), n(p["y"] ?: pos[1]), n(p["z"] ?: pos[2]))
-                    val ccx = n(p["cx"] ?: pos[0])
-                    val ccy = n(p["cy"] ?: pos[1])
+                    val npos = resolve(p)
+                    val ccx = if (hasParam(p, "i")) pos[0] + n(p["i"]) * unitsScale
+                        else if (hasParam(p, "cx")) n(p["cx"]) * unitsScale + totalOff()[0]
+                        else pos[0]
+                    val ccy = if (hasParam(p, "j")) pos[1] + n(p["j"]) * unitsScale
+                        else if (hasParam(p, "cy")) n(p["cy"]) * unitsScale + totalOff()[1]
+                        else pos[1]
                     doArc(ccx, ccy, npos[0], npos[1], npos[2], m == "ARC_CW", dia, col, idx)
                     pos[0] = npos[0]; pos[1] = npos[1]; pos[2] = npos[2]
                 }
                 "DRILL", "PECK", "CHIP", "BORE", "THREAD_R", "BORE_STD", "BORE_SPINDLE", "BORE_BACK", "BORE_MANUAL", "BORE_FINE" -> {
-                    val npos = resolve(n(p["x"] ?: pos[0]), n(p["y"] ?: pos[1]), n(p["z"] ?: -5))
-                    val hx = npos[0]; val hy = npos[1]; val hz = npos[2]
+                    val hx = resolveAxis(p, "x", 0)
+                    val hy = resolveAxis(p, "y", 1)
+                    val hz = if (hasParam(p, "z")) resolveAxis(p, "z", 2) else (-5.0 * unitsScale + totalOff()[2])
 
                     // rapid to hole location
                     val segR = Segment(pos[0], pos[1], pos[2], hx, hy, pos[2], dia, col, rapid = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps)
@@ -347,7 +423,7 @@ class Simulator(
                     updateBounds(cx + capR, cy + capR, targetZ)
                 }
                 "PROBE" -> {
-                    val npos = resolve(n(p["x"] ?: pos[0]), n(p["y"] ?: pos[1]), n(p["z"] ?: pos[2]))
+                    val npos = resolve(p)
                     val seg = Segment(pos[0], pos[1], pos[2], npos[0], npos[1], npos[2], dia, col, rapid = false, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps)
                     checkCollision(seg)
                     applyCut(seg)
@@ -396,6 +472,6 @@ class Simulator(
             c = rot[2]
         )
 
-        return TraceResult(segs, bounds, stats, hm)
+        return TraceResult(segs, bounds, stats, hm, extraWarnings)
     }
 }

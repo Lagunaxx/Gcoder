@@ -143,9 +143,9 @@ fun MainMenuSheet(
                 onClick = { onDismiss(); onOpenFunctions() }
             )
             MenuItem(
-                icon = Icons.Default.Refresh,
-                title = "Пересчитать симуляцию",
-                subtitle = "Обновить 3D модель и проверить коллизии",
+                icon = Icons.Default.PlayArrow,
+                title = "Транслировать код и обновить 3D",
+                subtitle = "Перевести псевдокод в Mach3 G-код и пересчитать симуляцию",
                 tint = Color(0xFF4ADE80),
                 onClick = { onDismiss(); onRegenerate() }
             )

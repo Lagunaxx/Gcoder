@@ -136,8 +136,15 @@ fun LogTab(
                             Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFEF4444), modifier = Modifier.size(20.dp))
                             Spacer(modifier = Modifier.width(8.dp))
                             Column(modifier = Modifier.weight(1f)) {
+                                val locLabel = if (coll.nLabel.isNotEmpty()) {
+                                    "G-код ${coll.nLabel}"
+                                } else if (coll.cmdIndex >= 0) {
+                                    "Команда #${coll.cmdIndex + 1}"
+                                } else {
+                                    "G-код"
+                                }
                                 Text(
-                                    text = "Команда N%03d: %s".format((coll.cmdIndex + 1) * 10, coll.reason),
+                                    text = "$locLabel: ${coll.reason}",
                                     color = Color(0xFFFCA5A5),
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 13.sp

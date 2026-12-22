@@ -33,7 +33,9 @@ data class CollisionInfo(
     val reason: String,
     val x: Double,
     val y: Double,
-    val z: Double
+    val z: Double,
+    val gLineIndex: Int = -1,
+    val nLabel: String = ""
 )
 
 data class SimulationStats(

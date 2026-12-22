@@ -33,6 +33,7 @@ fun MoreTab(
     postamble: List<Command>,
     settings: SimSettings,
     evaluatedVars: Map<String, Double>,
+    varAddressMap: Map<String, Int> = emptyMap(),
     onAddVar: () -> Unit,
     onEditVar: (UserVar) -> Unit,
     onDeleteVar: (UserVar) -> Unit,
@@ -125,14 +126,24 @@ fun MoreTab(
                                             modifier = Modifier.padding(10.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Text(
-                                                text = v.name,
-                                                color = Color(0xFF38BDF8),
-                                                fontFamily = FontFamily.Monospace,
-                                                fontWeight = FontWeight.Bold,
-                                                fontSize = 13.sp,
-                                                modifier = Modifier.width(70.dp)
-                                            )
+                                            val machAddr = varAddressMap[v.name]
+                                            Column(modifier = Modifier.width(78.dp)) {
+                                                Text(
+                                                    text = v.name,
+                                                    color = Color(0xFF38BDF8),
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 13.sp
+                                                )
+                                                if (machAddr != null) {
+                                                    Text(
+                                                        text = "#$machAddr",
+                                                        color = Color(0xFF2DD4BF),
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 10.sp
+                                                    )
+                                                }
+                                            }
                                             Text(
                                                 text = "= ${v.value}",
                                                 color = Color.White,

@@ -420,8 +420,9 @@ fun MainScreen(viewModel: MainViewModel) {
             onOpenGridDialog = { showGridSettingsDialog = true },
             onOpenHelp = { showHelpDialog = true },
             onRegenerate = {
-                viewModel.recalculate()
-                Toast.makeText(context, "Симуляция пересчитана", Toast.LENGTH_SHORT).show()
+                val (lineCount, warnCount) = viewModel.translatePseudocodeToGCode()
+                val msg = if (warnCount > 0) "Транслировано: $lineCount строк ($warnCount предупрежд.)" else "Транслировано: $lineCount строк"
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             }
         )
     }
@@ -651,6 +652,18 @@ private fun WorkTabContent(
     val preamble by viewModel.preamble.collectAsState()
     val postamble by viewModel.postamble.collectAsState()
     val evaluatedVars by viewModel.evaluatedVars.collectAsState()
+    val isGCodeOutdated by viewModel.isGCodeOutdated.collectAsState()
+    val translationWarnings by viewModel.translationWarnings.collectAsState()
+    val varAddressMap by viewModel.varAddressMap.collectAsState()
+    val labelToNMap by viewModel.labelToNMap.collectAsState()
+    val highlightedGLineIndices by viewModel.highlightedGLineIndices.collectAsState()
+    val context = LocalContext.current
+
+    val onTranslate: () -> Unit = {
+        val (lineCount, warnCount) = viewModel.translatePseudocodeToGCode()
+        val msg = if (warnCount > 0) "Mach3 G-код: $lineCount строк ($warnCount предупрежд.)" else "Mach3 G-код готов: $lineCount строк"
+        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+    }
 
     when (activeTab) {
         0 -> {
@@ -658,6 +671,9 @@ private fun WorkTabContent(
                 commands = commands,
                 selectedIndex = selectedIndex,
                 collisionCommandIndices = collisionIndices,
+                isGCodeOutdated = isGCodeOutdated,
+                labelToNMap = labelToNMap,
+                onTranslateCode = onTranslate,
                 onSelectIndex = { viewModel.selectCommand(it) },
                 onAddCommand = onAddCommand,
                 onEditCommand = onEditCommand,
@@ -670,11 +686,17 @@ private fun WorkTabContent(
             GCodeTab(
                 gcodeLines = gcodeLines,
                 unrollLoops = settings.unrollLoops,
+                isGCodeOutdated = isGCodeOutdated,
+                warnings = translationWarnings,
+                highlightedLineIndices = highlightedGLineIndices,
+                onTranslateCode = onTranslate,
                 onToggleUnrollLoops = {
                     viewModel.updateSettings(settings.copy(unrollLoops = it))
                 },
-                onExportGCode = {
-                    // G-Code is visible and copyable on screen
+                onApplyEditedGCode = { raw ->
+                    val (lineCount, warnCount) = viewModel.updateRawGCodeAndSimulate(raw)
+                    val msg = if (warnCount > 0) "3D по G-коду: $lineCount строк ($warnCount предупрежд.)" else "3D пересчитано по G-коду ($lineCount строк)"
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 },
                 onImportGCode = onImportGCode
             )
@@ -706,6 +728,7 @@ private fun WorkTabContent(
                 postamble = postamble,
                 settings = settings,
                 evaluatedVars = evaluatedVars,
+                varAddressMap = varAddressMap,
                 onAddVar = onAddVar,
                 onEditVar = onEditVar,
                 onDeleteVar = { viewModel.deleteVariable(it) },
