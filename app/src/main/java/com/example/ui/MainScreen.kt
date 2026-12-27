@@ -2,6 +2,8 @@ package com.example.ui
 
 import android.content.res.Configuration
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -22,7 +24,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.core.FunctionIo
 import com.example.model.Command
+import com.example.model.FunctionDef
 import com.example.model.Tool
 import com.example.model.UserVar
 import com.example.ui.components.PlayController
@@ -60,6 +64,8 @@ fun MainScreen(viewModel: MainViewModel) {
     val currentStepIndex by viewModel.currentStepIndex.collectAsState()
     val isPlaying by viewModel.isPlaying.collectAsState()
     val speedMultiplier by viewModel.speedMultiplier.collectAsState()
+    val currentProjectName by viewModel.currentProjectName.collectAsState()
+    val selectedRange by viewModel.selectedRange.collectAsState()
 
     // Interactive window split ratio (Requirement 1)
     var splitRatio by remember { mutableFloatStateOf(if (isLandscape) 0.50f else 0.46f) }
@@ -80,6 +86,163 @@ fun MainScreen(viewModel: MainViewModel) {
     var showHelpDialog by remember { mutableStateOf(false) }
     var showGCodeImportDialog by remember { mutableStateOf(false) }
     var showGridSettingsDialog by remember { mutableStateOf(false) }
+
+    // Function dialogs & SAF export target state
+    var showLoadFunctionDialog by remember { mutableStateOf(false) }
+    var showFunctionEditorDialog by remember { mutableStateOf(false) }
+    var functionToEdit by remember { mutableStateOf<FunctionDef?>(null) }
+    var isCreatingFunctionFromEditor by remember { mutableStateOf(false) }
+    var functionToCall by remember { mutableStateOf<FunctionDef?>(null) }
+    var pendingExportFunction by remember { mutableStateOf<FunctionDef?>(null) }
+    var moreInitialSubSection by remember { mutableIntStateOf(0) }
+
+    // Android SAF file pickers (zero storage permissions required)
+    val saveProjectLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.saveProjectToUri(uri).onSuccess { name ->
+                Toast.makeText(context, "Проект сохранён: $name", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(context, "Ошибка сохранения: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val openProjectLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.loadProjectFromUri(uri).onSuccess { (name, count) ->
+                activeWorkTab = 0
+                Toast.makeText(context, "Открыт $name ($count команд)", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(context, "Ошибка открытия проекта: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val exportGCodeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportGCodeToUri(uri).onSuccess { (name, count) ->
+                Toast.makeText(context, "G-код сохранён: $name ($count строк)", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(context, "Ошибка экспорта: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val importGCodeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importGCodeFromUri(uri).onSuccess { (name, count, warns) ->
+                activeWorkTab = 0
+                val msg = if (warns > 0) {
+                    "Импортирован $name → $count команд ($warns предупрежд.)"
+                } else {
+                    "Импортирован $name → $count команд"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            }.onFailure { err ->
+                Toast.makeText(context, "Ошибка импорта G-кода: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val onSaveProjectPick: () -> Unit = {
+        val suggested = currentProjectName.ifBlank { "project.gcp" }
+        saveProjectLauncher.launch(suggested)
+    }
+    val onOpenProjectPick: () -> Unit = {
+        openProjectLauncher.launch(arrayOf("*/*"))
+    }
+    val onExportGCodePick: () -> Unit = {
+        if (gcodeLines.isEmpty()) {
+            Toast.makeText(context, "Сначала нажмите «Транслировать код»", Toast.LENGTH_SHORT).show()
+        } else {
+            val baseName = currentProjectName.substringBeforeLast('.').ifBlank { "program" }
+            exportGCodeLauncher.launch("${baseName}.tap")
+        }
+    }
+    val onImportGCodePick: () -> Unit = {
+        importGCodeLauncher.launch(arrayOf("*/*"))
+    }
+
+    val exportFunctionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val fn = pendingExportFunction
+        pendingExportFunction = null
+        if (uri != null && fn != null) {
+            viewModel.exportFunctionToUri(uri, fn).onSuccess { name ->
+                Toast.makeText(context, "Функция ${fn.name} сохранена: $name", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(context, "Ошибка выгрузки функции: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val exportLibraryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportFunctionLibraryToUri(uri).onSuccess { (name, count) ->
+                Toast.makeText(context, "Библиотека сохранена: $name ($count ф.)", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(context, "Ошибка выгрузки библиотеки: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val importFunctionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importFunctionsFromUri(uri).onSuccess { (name, list) ->
+                val msg = if (list.size == 1) {
+                    "Загружена функция ${list[0].name} из $name"
+                } else {
+                    "Загружено функций: ${list.size} из $name"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            }.onFailure { err ->
+                Toast.makeText(context, "Ошибка загрузки функции: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val onExportFunctionPick: (FunctionDef) -> Unit = { fn ->
+        pendingExportFunction = fn
+        exportFunctionLauncher.launch("${fn.name}.json")
+    }
+    val onExportLibraryPick: () -> Unit = {
+        if (functions.isEmpty()) {
+            Toast.makeText(context, "Библиотека функций пуста", Toast.LENGTH_SHORT).show()
+        } else {
+            exportLibraryLauncher.launch("functions_library.json")
+        }
+    }
+    val onImportFunctionsPick: () -> Unit = {
+        importFunctionsLauncher.launch(arrayOf("*/*"))
+    }
+    val onSaveToFunctionFromEditor: () -> Unit = {
+        functionToEdit = null
+        isCreatingFunctionFromEditor = true
+        showFunctionEditorDialog = true
+    }
+    val onCreateNewFunction: () -> Unit = {
+        functionToEdit = null
+        isCreatingFunctionFromEditor = false
+        showFunctionEditorDialog = true
+    }
+    val onEditExistingFunction: (FunctionDef) -> Unit = { fn ->
+        functionToEdit = fn
+        isCreatingFunctionFromEditor = false
+        showFunctionEditorDialog = true
+    }
 
     val cameraState = rememberCamera3DState()
 
@@ -264,7 +427,23 @@ fun MainScreen(viewModel: MainViewModel) {
                                     showVarDialog = true
                                 },
                                 onEditStock = { showStockDialog = true },
-                                onImportGCode = { showGCodeImportDialog = true }
+                                onExportGCode = onExportGCodePick,
+                                onImportGCode = onImportGCodePick,
+                                onPasteGCode = { showGCodeImportDialog = true },
+                                moreInitialSubSection = moreInitialSubSection,
+                                onSaveToFunction = onSaveToFunctionFromEditor,
+                                onLoadFunction = { showLoadFunctionDialog = true },
+                                onCallFunction = { fn -> functionToCall = fn },
+                                onCreateFunction = onCreateNewFunction,
+                                onEditFunction = onEditExistingFunction,
+                                onLoadFunctionToEditor = { fn ->
+                                    viewModel.loadFunctionIntoEditor(fn)
+                                    activeWorkTab = 0
+                                    Toast.makeText(context, "Функция ${fn.name} открыта в редакторе", Toast.LENGTH_SHORT).show()
+                                },
+                                onImportFunctions = onImportFunctionsPick,
+                                onExportFunction = onExportFunctionPick,
+                                onExportLibrary = onExportLibraryPick
                             )
                         }
                     }
@@ -377,7 +556,23 @@ fun MainScreen(viewModel: MainViewModel) {
                                     showVarDialog = true
                                 },
                                 onEditStock = { showStockDialog = true },
-                                onImportGCode = { showGCodeImportDialog = true }
+                                onExportGCode = onExportGCodePick,
+                                onImportGCode = onImportGCodePick,
+                                onPasteGCode = { showGCodeImportDialog = true },
+                                moreInitialSubSection = moreInitialSubSection,
+                                onSaveToFunction = onSaveToFunctionFromEditor,
+                                onLoadFunction = { showLoadFunctionDialog = true },
+                                onCallFunction = { fn -> functionToCall = fn },
+                                onCreateFunction = onCreateNewFunction,
+                                onEditFunction = onEditExistingFunction,
+                                onLoadFunctionToEditor = { fn ->
+                                    viewModel.loadFunctionIntoEditor(fn)
+                                    activeWorkTab = 0
+                                    Toast.makeText(context, "Функция ${fn.name} открыта в редакторе", Toast.LENGTH_SHORT).show()
+                                },
+                                onImportFunctions = onImportFunctionsPick,
+                                onExportFunction = onExportFunctionPick,
+                                onExportLibrary = onExportLibraryPick
                             )
                         }
                     }
@@ -398,32 +593,22 @@ fun MainScreen(viewModel: MainViewModel) {
                 viewModel.loadDemoProject()
                 Toast.makeText(context, "Загружен пример фрезерования", Toast.LENGTH_SHORT).show()
             },
-            onSaveProject = {
-                val ok = viewModel.saveProjectToFile()
-                Toast.makeText(context, if (ok) "Проект успешно сохранен!" else "Ошибка сохранения", Toast.LENGTH_SHORT).show()
-            },
-            onOpenProject = {
-                val ok = viewModel.loadProjectFromFile()
-                Toast.makeText(context, if (ok) "Проект загружен!" else "Сохраненный проект не найден", Toast.LENGTH_SHORT).show()
-            },
-            onExportGCode = {
-                activeWorkTab = 1
-                Toast.makeText(context, "Перейдите во вкладку G-код для экспорта", Toast.LENGTH_SHORT).show()
-            },
-            onImportGCode = {
-                showGCodeImportDialog = true
-            },
+            onSaveProject = onSaveProjectPick,
+            onOpenProject = onOpenProjectPick,
+            onExportGCode = onExportGCodePick,
+            onImportGCode = onImportGCodePick,
             onEditStock = { showStockDialog = true },
             onOpenTools = { activeWorkTab = 2 },
-            onOpenFunctions = { activeWorkTab = 4 },
-            onOpenSettings = { activeWorkTab = 4 },
+            onOpenFunctions = { moreInitialSubSection = 2; activeWorkTab = 4 },
+            onOpenSettings = { moreInitialSubSection = 4; activeWorkTab = 4 },
             onOpenGridDialog = { showGridSettingsDialog = true },
             onOpenHelp = { showHelpDialog = true },
             onRegenerate = {
                 val (lineCount, warnCount) = viewModel.translatePseudocodeToGCode()
                 val msg = if (warnCount > 0) "Транслировано: $lineCount строк ($warnCount предупрежд.)" else "Транслировано: $lineCount строк"
                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-            }
+            },
+            currentProjectName = currentProjectName
         )
     }
 
@@ -433,6 +618,7 @@ fun MainScreen(viewModel: MainViewModel) {
             initialCommand = null,
             functions = functions,
             knownVariables = evaluatedVars,
+            projectVariables = variables,
             onDismiss = { showCommandDialog = false },
             onConfirm = { cmd ->
                 viewModel.addCommand(cmd)
@@ -447,6 +633,7 @@ fun MainScreen(viewModel: MainViewModel) {
             initialCommand = cmd,
             functions = functions,
             knownVariables = evaluatedVars,
+            projectVariables = variables,
             onDismiss = { commandToEdit = null },
             onConfirm = { newCmd ->
                 viewModel.editCommand(idx, newCmd)
@@ -559,6 +746,111 @@ fun MainScreen(viewModel: MainViewModel) {
             }
         )
     }
+
+    // Load Function Picker (from PseudocodeTab)
+    if (showLoadFunctionDialog) {
+        LoadFunctionDialog(
+            functions = functions,
+            onDismiss = { showLoadFunctionDialog = false },
+            onImportFromFile = {
+                showLoadFunctionDialog = false
+                onImportFunctionsPick()
+            },
+            onCreateNew = {
+                showLoadFunctionDialog = false
+                onCreateNewFunction()
+            },
+            onCallFunction = { fn ->
+                showLoadFunctionDialog = false
+                functionToCall = fn
+            },
+            onLoadBodyToEdit = { fn ->
+                showLoadFunctionDialog = false
+                viewModel.loadFunctionIntoEditor(fn)
+                activeWorkTab = 0
+                Toast.makeText(context, "Функция ${fn.name} открыта в редакторе", Toast.LENGTH_SHORT).show()
+            },
+            onInsertBodyCopy = { fn ->
+                showLoadFunctionDialog = false
+                viewModel.insertFunctionBodyIntoEditor(fn)
+                activeWorkTab = 0
+                Toast.makeText(context, "Вставлено ${fn.body.size} команд из ${fn.name}", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    // Function Editor Dialog (Create from scratch, Save from editor, or Edit existing)
+    if (showFunctionEditorDialog) {
+        FunctionEditorDialog(
+            initialFunction = functionToEdit,
+            editorCommands = commands,
+            selectedCommandIndex = selectedCmdIndex,
+            initialRange = if (isCreatingFunctionFromEditor) selectedRange else null,
+            projectVariables = variables,
+            existingFunctionNames = functions.map { it.name }.toSet(),
+            isCreatingFromEditor = isCreatingFunctionFromEditor,
+            onDismiss = { showFunctionEditorDialog = false },
+            onOpenBodyInEditor = { fn ->
+                viewModel.saveFunction(fn, oldName = functionToEdit?.name)
+                showFunctionEditorDialog = false
+                viewModel.loadFunctionIntoEditor(fn)
+                activeWorkTab = 0
+                Toast.makeText(context, "Тело ${fn.name} открыто в редакторе", Toast.LENGTH_SHORT).show()
+            },
+            onSave = { result ->
+                val fn = result.functionDef
+                viewModel.saveFunction(fn, oldName = functionToEdit?.name)
+                if (result.replaceRange != null) {
+                    val argDefaults = fn.params.associate { it.name to it.defaultVal }
+                    val callCmd = FunctionIo.buildCallCommand(
+                        fn = fn,
+                        argValuesByParam = argDefaults,
+                        mode = result.callMode,
+                        paramOrder = fn.params.map { it.name }
+                    )
+                    viewModel.replaceRangeWithFunctionCall(
+                        fromIdx = result.replaceRange.first,
+                        toIdx = result.replaceRange.last,
+                        callCmd = callCmd
+                    )
+                } else {
+                    viewModel.clearRangeSelection()
+                }
+                showFunctionEditorDialog = false
+                Toast.makeText(
+                    context,
+                    "Функция ${fn.name}(${fn.params.joinToString(", ") { it.name }}) сохранена",
+                    Toast.LENGTH_SHORT
+                ).show()
+                if (result.exportToFile) {
+                    onExportFunctionPick(fn)
+                }
+            }
+        )
+    }
+
+    // Ordered Function Call Binding Dialog
+    functionToCall?.let { fn ->
+        FunctionCallDialog(
+            functionDef = fn,
+            projectVariables = variables,
+            evaluatedVars = evaluatedVars,
+            onDismiss = { functionToCall = null },
+            onInsertBody = {
+                viewModel.insertFunctionBodyIntoEditor(fn)
+                functionToCall = null
+                activeWorkTab = 0
+                Toast.makeText(context, "Вставлено ${fn.body.size} команд из ${fn.name}", Toast.LENGTH_SHORT).show()
+            },
+            onConfirmCall = { callCmd ->
+                viewModel.addCommand(callCmd)
+                functionToCall = null
+                activeWorkTab = 0
+                val sig = FunctionIo.formatCallSignature(callCmd, fn, includeMode = true)
+                Toast.makeText(context, "Добавлен вызов: $sig", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
 }
 
 @Composable
@@ -637,7 +929,19 @@ private fun WorkTabContent(
     onAddVar: () -> Unit,
     onEditVar: (UserVar) -> Unit,
     onEditStock: () -> Unit,
-    onImportGCode: () -> Unit
+    onExportGCode: () -> Unit,
+    onImportGCode: () -> Unit,
+    onPasteGCode: () -> Unit,
+    moreInitialSubSection: Int = 0,
+    onSaveToFunction: () -> Unit = {},
+    onLoadFunction: () -> Unit = {},
+    onCallFunction: (FunctionDef) -> Unit = {},
+    onCreateFunction: () -> Unit = {},
+    onEditFunction: (FunctionDef) -> Unit = {},
+    onLoadFunctionToEditor: (FunctionDef) -> Unit = {},
+    onImportFunctions: () -> Unit = {},
+    onExportFunction: (FunctionDef) -> Unit = {},
+    onExportLibrary: () -> Unit = {}
 ) {
     val commands by viewModel.commands.collectAsState()
     val selectedIndex by viewModel.selectedCommandIndex.collectAsState()
@@ -649,6 +953,9 @@ private fun WorkTabContent(
     val variables by viewModel.variables.collectAsState()
     val stock by viewModel.stock.collectAsState()
     val functions by viewModel.functions.collectAsState()
+    val editingFunctionName by viewModel.editingFunctionName.collectAsState()
+    val isRangeSelectMode by viewModel.isRangeSelectMode.collectAsState()
+    val selectedRange by viewModel.selectedRange.collectAsState()
     val preamble by viewModel.preamble.collectAsState()
     val postamble by viewModel.postamble.collectAsState()
     val evaluatedVars by viewModel.evaluatedVars.collectAsState()
@@ -673,13 +980,33 @@ private fun WorkTabContent(
                 collisionCommandIndices = collisionIndices,
                 isGCodeOutdated = isGCodeOutdated,
                 labelToNMap = labelToNMap,
+                functions = functions,
+                editingFunctionName = editingFunctionName,
+                isRangeSelectMode = isRangeSelectMode,
+                selectedRange = selectedRange,
                 onTranslateCode = onTranslate,
                 onSelectIndex = { viewModel.selectCommand(it) },
                 onAddCommand = onAddCommand,
                 onEditCommand = onEditCommand,
                 onDeleteCommand = { viewModel.deleteCommand(it) },
                 onMoveCommand = { idx, delta -> viewModel.moveCommand(idx, delta) },
-                onDuplicateCommand = { viewModel.duplicateCommand(it) }
+                onDuplicateCommand = { viewModel.duplicateCommand(it) },
+                onSaveToFunction = onSaveToFunction,
+                onLoadFunction = onLoadFunction,
+                onSaveEditingFunction = {
+                    val saved = viewModel.saveEditingFunctionBody()
+                    if (saved != null) {
+                        Toast.makeText(context, "Функция ${saved.name} обновлена (${saved.body.size} команд)", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onCloseEditingFunction = {
+                    viewModel.closeFunctionEditor(restoreMain = true)
+                    Toast.makeText(context, "Возврат к основной программе", Toast.LENGTH_SHORT).show()
+                },
+                onToggleRangeSelectMode = { viewModel.toggleRangeSelectMode() },
+                onStartRangeAt = { idx -> viewModel.startRangeSelectionAt(idx) },
+                onRangeTap = { idx -> viewModel.handleRangeTap(idx) },
+                onClearRange = { viewModel.clearRangeSelection() }
             )
         }
         1 -> {
@@ -698,7 +1025,9 @@ private fun WorkTabContent(
                     val msg = if (warnCount > 0) "3D по G-коду: $lineCount строк ($warnCount предупрежд.)" else "3D пересчитано по G-коду ($lineCount строк)"
                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 },
-                onImportGCode = onImportGCode
+                onExportGCode = onExportGCode,
+                onImportGCode = onImportGCode,
+                onPasteGCode = onPasteGCode
             )
         }
         2 -> {
@@ -733,10 +1062,21 @@ private fun WorkTabContent(
                 onEditVar = onEditVar,
                 onDeleteVar = { viewModel.deleteVariable(it) },
                 onEditStock = onEditStock,
-                onInsertFunction = { fn -> viewModel.insertFunctionCall(fn) },
+                onInsertFunction = onCallFunction,
+                onCreateFunction = onCreateFunction,
+                onEditFunction = onEditFunction,
+                onDeleteFunction = { fn ->
+                    viewModel.deleteFunction(fn.name)
+                    Toast.makeText(context, "Функция ${fn.name} удалена", Toast.LENGTH_SHORT).show()
+                },
+                onLoadFunctionToEditor = onLoadFunctionToEditor,
+                onImportFunctions = onImportFunctions,
+                onExportFunction = onExportFunction,
+                onExportLibrary = onExportLibrary,
                 onEditPreamble = {},
                 onEditPostamble = {},
-                onUpdateSettings = { viewModel.updateSettings(it) }
+                onUpdateSettings = { viewModel.updateSettings(it) },
+                initialSubSection = moreInitialSubSection
             )
         }
     }

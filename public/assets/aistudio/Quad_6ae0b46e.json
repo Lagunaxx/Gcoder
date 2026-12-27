@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "function": {
+    "name": "QUAD",
+    "title": "Квадрат",
+    "description": "фрезирование контура квадрата",
+    "params": [
+      {
+        "name": "X1",
+        "default": "0",
+        "description": "Начало X"
+      },
+      {
+        "name": "Y1",
+        "default": "0",
+        "description": "Начало Y"
+      },
+      {
+        "name": "X2",
+        "default": "0",
+        "description": "Диагональ X"
+      },
+      {
+        "name": "Y2",
+        "default": "0",
+        "description": "Диагональ Y"
+      },
+      {
+        "name": "Z",
+        "default": "0",
+        "description": "Высота Z"
+      },
+      {
+        "name": "F",
+        "default": "F",
+        "description": "Скорость подачи F"
+      }
+    ],
+    "body": [
+      {
+        "mnemonic": "FEED",
+        "params": {
+          "x": "X1",
+          "y": "Y1",
+          "z": "Z",
+          "f": "F"
+        },
+        "raw": ""
+      },
+      {
+        "mnemonic": "FEED",
+        "params": {
+          "x": "X1",
+          "y": "Y2",
+          "z": "Z",
+          "f": "F"
+        },
+        "raw": ""
+      },
+      {
+        "mnemonic": "FEED",
+        "params": {
+          "x": "X2",
+          "y": "Y2",
+          "z": "Z",
+          "f": "F"
+        },
+        "raw": ""
+      },
+      {
+        "mnemonic": "FEED",
+        "params": {
+          "x": "X2",
+          "y": "Y1",
+          "z": "Z",
+          "f": "F"
+        },
+        "raw": ""
+      },
+      {
+        "mnemonic": "FEED",
+        "params": {
+          "x": "X1",
+          "y": "Y1",
+          "z": "Z",
+          "f": "F"
+        },
+        "raw": ""
+      }
+    ]
+  }
+}

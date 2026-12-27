@@ -1,8 +1,10 @@
 package com.example.ui.tabs
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -24,8 +26,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.CommandsDef
+import com.example.core.FunctionIo
 import com.example.model.Command
+import com.example.model.FunctionDef
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PseudocodeTab(
     commands: List<Command>,
@@ -33,6 +38,10 @@ fun PseudocodeTab(
     collisionCommandIndices: Set<Int>,
     isGCodeOutdated: Boolean,
     labelToNMap: Map<String, Int>,
+    functions: List<FunctionDef> = emptyList(),
+    editingFunctionName: String? = null,
+    isRangeSelectMode: Boolean = false,
+    selectedRange: IntRange? = null,
     onTranslateCode: () -> Unit,
     onSelectIndex: (Int) -> Unit,
     onAddCommand: () -> Unit,
@@ -40,6 +49,14 @@ fun PseudocodeTab(
     onDeleteCommand: (Int) -> Unit,
     onMoveCommand: (Int, Int) -> Unit,
     onDuplicateCommand: (Int) -> Unit,
+    onSaveToFunction: () -> Unit = {},
+    onLoadFunction: () -> Unit = {},
+    onSaveEditingFunction: () -> Unit = {},
+    onCloseEditingFunction: () -> Unit = {},
+    onToggleRangeSelectMode: () -> Unit = {},
+    onStartRangeAt: (Int) -> Unit = {},
+    onRangeTap: (Int) -> Unit = {},
+    onClearRange: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
@@ -80,27 +97,136 @@ fun PseudocodeTab(
                 }
 
                 // Explicit MANUAL Translate Button (no auto-translation)
-                Button(
-                    onClick = onTranslateCode,
-                    enabled = commands.isNotEmpty(),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isGCodeOutdated) Color(0xFFD97706) else Color(0xFF059669),
-                        disabledContainerColor = Color(0xFF334155)
-                    ),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("translate_code_button")
-                ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = if (isGCodeOutdated) "Транслировать код *" else "Транслировать код",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
-                    )
+                if (editingFunctionName == null) {
+                    Button(
+                        onClick = onTranslateCode,
+                        enabled = commands.isNotEmpty(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isGCodeOutdated) Color(0xFFD97706) else Color(0xFF059669),
+                            disabledContainerColor = Color(0xFF334155)
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("translate_code_button")
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (isGCodeOutdated) "Транслировать код *" else "Транслировать код",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                    }
+
+                    // Range Selection toggle button (for converting a block of lines into a function)
+                    if (isRangeSelectMode) {
+                        Button(
+                            onClick = onToggleRangeSelectMode,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0D9488)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("range_select_button")
+                        ) {
+                            Icon(Icons.Default.SelectAll, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (selectedRange != null) "Диапазон ${selectedRange.first + 1}–${selectedRange.last + 1}" else "Диапазон...",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = onToggleRangeSelectMode,
+                            enabled = commands.isNotEmpty(),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("range_select_button")
+                        ) {
+                            Icon(Icons.Default.SelectAll, contentDescription = null, tint = if (commands.isNotEmpty()) Color(0xFF2DD4BF) else Color(0xFF475569), modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Диапазон", fontSize = 12.sp, color = if (commands.isNotEmpty()) Color(0xFF2DD4BF) else Color(0xFF475569), fontWeight = FontWeight.Medium)
+                        }
+                    }
+
+                    // Function Load & Save buttons directly in the pseudocode editor
+                    OutlinedButton(
+                        onClick = onLoadFunction,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("load_function_button")
+                    ) {
+                        Icon(Icons.Default.Functions, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Загрузить fn", fontSize = 12.sp, color = Color(0xFF38BDF8), fontWeight = FontWeight.Medium)
+                    }
+
+                    if (selectedRange != null) {
+                        Button(
+                            onClick = onSaveToFunction,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("save_to_function_button")
+                        ) {
+                            Icon(Icons.Default.SaveAs, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "В функцию (${selectedRange.first + 1}–${selectedRange.last + 1})",
+                                fontSize = 12.sp,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = onSaveToFunction,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("save_to_function_button")
+                        ) {
+                            Icon(Icons.Default.SaveAs, contentDescription = null, tint = Color(0xFF6EE7B7), modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("В функцию", fontSize = 12.sp, color = Color(0xFF6EE7B7), fontWeight = FontWeight.Medium)
+                        }
+                    }
+                } else {
+                    Button(
+                        onClick = onSaveEditingFunction,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("save_editing_function_button")
+                    ) {
+                        Icon(Icons.Default.Save, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Сохранить $editingFunctionName", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    }
+
+                    OutlinedButton(
+                        onClick = onCloseEditingFunction,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text("К программе", fontSize = 12.sp, color = Color(0xFFCBD5E1))
+                    }
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -164,8 +290,77 @@ fun PseudocodeTab(
             }
         }
 
-        // Dirty-state notification banner (reminds user that translation is manual)
-        if (isGCodeOutdated) {
+        // Range selection banner (takes top visual priority when selecting lines for a function)
+        if (isRangeSelectMode || selectedRange != null) {
+            Surface(
+                color = Color(0xFF064E3B),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.SelectAll, contentDescription = null, tint = Color(0xFF6EE7B7), modifier = Modifier.size(18.dp))
+                    Text(
+                        text = when {
+                            selectedRange == null -> "Нажмите первую строку блока, затем последнюю"
+                            selectedRange.first == selectedRange.last -> "Выбрана строка №${selectedRange.first + 1}. Нажмите конец диапазона."
+                            else -> "Выбраны строки №${selectedRange.first + 1}–${selectedRange.last + 1} (${selectedRange.count()} шт.)"
+                        },
+                        color = Color(0xFFD1FAE5),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    if (selectedRange != null) {
+                        Button(
+                            onClick = onSaveToFunction,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("convert_range_to_function_button")
+                        ) {
+                            Text("В функцию", fontSize = 11.sp, color = Color(0xFF022C22), fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onClearRange,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, Color(0xFF6EE7B7)),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("clear_range_button")
+                    ) {
+                        Text("Сбросить", fontSize = 11.sp, color = Color(0xFFD1FAE5))
+                    }
+                }
+            }
+        } else if (editingFunctionName != null) {
+            Surface(
+                color = Color(0xFF0C4A6E),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Functions, contentDescription = null, tint = Color(0xFF7DD3FC), modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Редактируется тело функции «$editingFunctionName». После правок нажмите «Сохранить».",
+                        color = Color(0xFFE0F2FE),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+        } else if (isGCodeOutdated) {
             Surface(
                 color = Color(0xFF78350F),
                 modifier = Modifier
@@ -236,14 +431,21 @@ fun PseudocodeTab(
                         }
                     } else null
 
+                    val isInRange = selectedRange != null && index in selectedRange
+                    val isRangeStart = selectedRange != null && index == selectedRange.first
+                    val isRangeEnd = selectedRange != null && index == selectedRange.last
+
                     Surface(
                         shape = RoundedCornerShape(8.dp),
                         color = when {
+                            isInRange -> Color(0xFF0A3A30)
                             hasCollision -> Color(0x33EF4444)
                             isSelected -> Color(0xFF1E293B)
                             else -> Color(0xFF131D31)
                         },
                         border = when {
+                            isRangeStart || isRangeEnd -> BorderStroke(2.dp, Color(0xFF34D399))
+                            isInRange -> BorderStroke(1.dp, Color(0xFF10B981))
                             hasCollision -> BorderStroke(1.5.dp, Color(0xFFEF4444))
                             isSelected -> BorderStroke(1.5.dp, Color(0xFF38BDF8))
                             else -> null
@@ -251,7 +453,12 @@ fun PseudocodeTab(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = 2.dp)
-                            .clickable { onSelectIndex(index) }
+                            .combinedClickable(
+                                onClick = {
+                                    if (isRangeSelectMode) onRangeTap(index) else onSelectIndex(index)
+                                },
+                                onLongClick = { onStartRangeAt(index) }
+                            )
                     ) {
                         Row(
                             modifier = Modifier
@@ -259,11 +466,28 @@ fun PseudocodeTab(
                                 .padding(horizontal = 10.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            // Selection check indicator when inside a chosen range
+                            if (isInRange) {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = "Выбрано в диапазон",
+                                    tint = Color(0xFF34D399),
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .padding(end = 2.dp)
+                                )
+                            }
+
                             // Sequential step index (not fake G-code N-numbers!)
                             Text(
                                 text = "%2d".format(index + 1),
-                                color = if (isSelected) Color(0xFF38BDF8) else Color(0xFF64748B),
+                                color = when {
+                                    isInRange -> Color(0xFF6EE7B7)
+                                    isSelected -> Color(0xFF38BDF8)
+                                    else -> Color(0xFF64748B)
+                                },
                                 fontSize = 11.sp,
+                                fontWeight = if (isInRange) FontWeight.Bold else FontWeight.Normal,
                                 fontFamily = FontFamily.Monospace,
                                 modifier = Modifier.width(24.dp)
                             )
@@ -296,6 +520,31 @@ fun PseudocodeTab(
                                         fontSize = 12.sp,
                                         fontStyle = FontStyle.Italic
                                     )
+                                } else if (cmd.mnemonic == "CALL_FUNC") {
+                                    val fnName = cmd.params["name"]?.toString()?.trim().orEmpty()
+                                    val fnDef = functions.find { it.name == fnName }
+                                    val sig = FunctionIo.formatCallSignature(cmd, fnDef, includeMode = true)
+                                    Text(
+                                        text = sig,
+                                        color = Color(0xFF6EE7B7),
+                                        fontSize = 12.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    if (fnDef != null && fnDef.params.isNotEmpty()) {
+                                        Text(
+                                            text = "Парам.: " + fnDef.params.mapIndexed { idx, prm -> "#${idx + 1} ${prm.name}" }.joinToString(", "),
+                                            color = Color(0xFF64748B),
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    } else if (fnDef == null) {
+                                        Text(
+                                            text = "Функция не найдена в библиотеке",
+                                            color = Color(0xFFF87171),
+                                            fontSize = 10.sp
+                                        )
+                                    }
                                 } else {
                                     val paramStr = cmd.params.entries.joinToString(" ") { (k, v) ->
                                         if (v is Double) "$k=%.3f".format(v).trimEnd('0').trimEnd('.') else "$k=$v"
@@ -329,6 +578,27 @@ fun PseudocodeTab(
                                         color = Color(0xFF6EE7B7),
                                         fontSize = 10.sp,
                                         fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+
+                            // Range boundary badge (for clarity)
+                            if (isRangeStart || isRangeEnd) {
+                                Surface(
+                                    shape = RoundedCornerShape(4.dp),
+                                    color = Color(0xFF059669),
+                                    modifier = Modifier.padding(end = 4.dp)
+                                ) {
+                                    Text(
+                                        text = when {
+                                            isRangeStart && isRangeEnd -> "БЛОК"
+                                            isRangeStart -> "НАЧ"
+                                            else -> "КОН"
+                                        },
+                                        color = Color.White,
+                                        fontSize = 9.sp,
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                                     )

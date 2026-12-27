@@ -35,7 +35,9 @@ fun GCodeTab(
     onTranslateCode: () -> Unit,
     onToggleUnrollLoops: (Boolean) -> Unit,
     onApplyEditedGCode: (String) -> Unit,
+    onExportGCode: () -> Unit,
     onImportGCode: () -> Unit,
+    onPasteGCode: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val clipboardManager = LocalClipboardManager.current
@@ -100,17 +102,34 @@ fun GCodeTab(
                     }
 
                     IconButton(
+                        onClick = onExportGCode,
+                        modifier = Modifier.testTag("export_gcode_button")
+                    ) {
+                        Icon(Icons.Default.FileDownload, contentDescription = "Экспорт G-кода в файл", tint = Color(0xFF4ADE80))
+                    }
+
+                    IconButton(
+                        onClick = onImportGCode,
+                        modifier = Modifier.testTag("import_gcode_button")
+                    ) {
+                        Icon(Icons.Default.FileUpload, contentDescription = "Импорт G-кода из файла", tint = Color(0xFFF59E0B))
+                    }
+
+                    IconButton(
+                        onClick = onPasteGCode,
+                        modifier = Modifier.testTag("paste_gcode_button")
+                    ) {
+                        Icon(Icons.Default.ContentPasteGo, contentDescription = "Вставить G-код текстом", tint = Color(0xFFCBD5E1))
+                    }
+
+                    IconButton(
                         onClick = {
                             val text = gcodeLines.joinToString("\n")
                             clipboardManager.setText(AnnotatedString(text))
                             Toast.makeText(context, "G-код скопирован в буфер", Toast.LENGTH_SHORT).show()
                         }
                     ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "Копировать", tint = Color(0xFF4ADE80))
-                    }
-
-                    IconButton(onClick = onImportGCode) {
-                        Icon(Icons.Default.FileUpload, contentDescription = "Импорт G-кода", tint = Color(0xFFF59E0B))
+                        Icon(Icons.Default.ContentCopy, contentDescription = "Копировать", tint = Color(0xFF94A3B8))
                     }
                 }
             }

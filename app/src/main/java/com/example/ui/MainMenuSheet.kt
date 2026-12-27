@@ -34,7 +34,8 @@ fun MainMenuSheet(
     onOpenSettings: () -> Unit,
     onOpenGridDialog: () -> Unit,
     onOpenHelp: () -> Unit,
-    onRegenerate: () -> Unit
+    onRegenerate: () -> Unit,
+    currentProjectName: String = ""
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -58,7 +59,12 @@ fun MainMenuSheet(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Menu, contentDescription = null, tint = Color(0xFF38BDF8))
                     Spacer(modifier = Modifier.width(10.dp))
-                    Text("Главное меню", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    Column {
+                        Text("Главное меню", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                        if (currentProjectName.isNotBlank()) {
+                            Text("Файл: $currentProjectName", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                        }
+                    }
                 }
                 IconButton(onClick = onDismiss) {
                     Icon(Icons.Default.Close, contentDescription = "Закрыть", tint = Color(0xFF94A3B8))
@@ -85,15 +91,15 @@ fun MainMenuSheet(
             )
             MenuItem(
                 icon = Icons.Default.Save,
-                title = "Сохранить проект",
-                subtitle = "Сохранить команды, инструменты, переменные",
+                title = "Сохранить проект (выбрать файл)",
+                subtitle = "Сохранить команды, инструменты, переменные, настройки (.gcp)",
                 tint = Color(0xFFF59E0B),
                 onClick = { onDismiss(); onSaveProject() }
             )
             MenuItem(
                 icon = Icons.Default.FolderOpen,
-                title = "Открыть проект",
-                subtitle = "Загрузить ранее сохраненный проект",
+                title = "Открыть проект (выбрать файл)",
+                subtitle = "Загрузить файл проекта (.gcp / .json) с устройства",
                 tint = Color(0xFFCBD5E1),
                 onClick = { onDismiss(); onOpenProject() }
             )
@@ -104,15 +110,15 @@ fun MainMenuSheet(
             MenuSectionHeader("G-КОД И СТАНОК")
             MenuItem(
                 icon = Icons.Default.FileDownload,
-                title = "Экспорт G-кода",
+                title = "Экспорт G-кода (выбрать файл)",
                 subtitle = "Сохранить файл .tap / .nc / .gcode для станка",
                 tint = Color(0xFF38BDF8),
                 onClick = { onDismiss(); onExportGCode() }
             )
             MenuItem(
                 icon = Icons.Default.FileUpload,
-                title = "Импорт G-кода",
-                subtitle = "Преобразовать файл G-кода в псевдокод",
+                title = "Импорт G-кода (выбрать файл)",
+                subtitle = "Обратная трансляция файла G-кода в псевдокод и 3D",
                 tint = Color(0xFFF59E0B),
                 onClick = { onDismiss(); onImportGCode() }
             )

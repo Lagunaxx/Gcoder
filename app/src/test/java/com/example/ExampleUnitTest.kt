@@ -200,4 +200,415 @@ class ExampleUnitTest {
         assertEquals(20.0, lastFeed.y1, 1e-4)
         assertEquals(5.0, lastFeed.z1, 1e-4)
     }
+
+    @Test
+    fun testReverseTranslationRestoresLabelsVarsAndOmitsUnreferencedNs() {
+        val vars = listOf(
+            UserVar("W", "60"),
+            UserVar("L", "100"),
+            UserVar("STEP", "5"),
+            UserVar("PASS", "{W // STEP + 1}"),
+            UserVar("DEPTH", "-1")
+        )
+        val (env, _) = FormulaEval.buildEnv(vars)
+        val tools = listOf(Tool(1, "End mill 3mm", 3.0, 200.0, 8000))
+        val original = listOf(
+            Command("TOOL", mapOf("tool" to 1)),
+            Command("RAPID", mapOf("z" to 5.0)),
+            Command("VAR", mapOf("name" to "#200", "value" to "0")),
+            Command("LABEL", mapOf("name" to "LOOP")),
+            Command("RAPID", mapOf("x" to 0.0, "y" to "{#200 * STEP}")),
+            Command("FEED", mapOf("z" to "{DEPTH}", "f" to 150.0)),
+            Command("FEED", mapOf("x" to "{L}")),
+            Command("VAR_ADD", mapOf("name" to "#200", "delta" to "1")),
+            Command("IF", mapOf("lhs" to "#200", "op" to "LT", "rhs" to "{PASS}", "target" to "LOOP")),
+            Command("END")
+        )
+
+        val gcodeText = GCodeGenerator(
+            toolsList = tools,
+            variables = env,
+            preamble = listOf(Command("UNITS_MM"), Command("ABS")),
+            userVarDefs = vars
+        ).generate(original).joinToString("\n")
+
+        val reverse = GCodeParser().parseForPseudocode(gcodeText)
+        val labelNames = reverse.commands.filter { it.mnemonic == "LABEL" }.map { it.params["name"]?.toString() }
+
+        // ONLY the real LOOP label should remain — NO spammy L10, L20, L30...
+        assertEquals(listOf("LOOP"), labelNames)
+
+        // Named variables must be restored into extractedVars
+        val varNames = reverse.extractedVars.map { it.name }
+        assertTrue("Expected W restored in extractedVars, got $varNames", "W" in varNames)
+        assertTrue("Expected STEP restored in extractedVars, got $varNames", "STEP" in varNames)
+        assertTrue("Expected PASS restored in extractedVars, got $varNames", "PASS" in varNames)
+
+        // IF must point back to LOOP and use restored PASS
+        val ifCmd = reverse.commands.first { it.mnemonic == "IF" }
+        assertEquals("LOOP", ifCmd.params["target"])
+        assertEquals("PASS", ifCmd.params["rhs"])
+
+        // Omitted axes must stay omitted after reverse translation
+        val g1X = reverse.commands.first { it.mnemonic == "FEED" && it.params.containsKey("x") }
+        assertEquals("L", g1X.params["x"])
+        assertFalse(g1X.params.containsKey("y"))
+        assertFalse(g1X.params.containsKey("z"))
+    }
+
+    @Test
+    fun testFunctionIoPythonFormatRoundTripAndLibrary() {
+        val pythonJson = """
+            {
+              "version": 1,
+              "function": {
+                "name": "SLOT_XY",
+                "title": "Паз",
+                "description": "Фрезерует паз от x0,y0 длиной len",
+                "params": [
+                  { "name": "x0", "default": "0", "description": "Начало X" },
+                  { "name": "y0", "default": "0", "description": "Начало Y" },
+                  { "name": "len", "default": "40", "description": "Длина" }
+                ],
+                "body": [
+                  { "mnemonic": "RAPID", "params": { "x": "{x0}", "y": "{y0}" }, "raw": "" },
+                  { "mnemonic": "FEED", "params": { "x": "{x0 + len}" }, "raw": "" }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val imported = com.example.core.FunctionIo.importFunctionsJson(pythonJson).getOrThrow()
+        assertEquals(1, imported.size)
+        val fn = imported[0]
+        assertEquals("SLOT_XY", fn.name)
+        assertEquals(listOf("x0", "y0", "len"), fn.params.map { it.name })
+        assertEquals("40", fn.params[2].defaultVal)
+        assertEquals(2, fn.body.size)
+
+        // Export library & re-import
+        val libJson = com.example.core.FunctionIo.exportLibraryJson(listOf(fn, fn.copy(name = "SLOT_2")))
+        val reimported = com.example.core.FunctionIo.importFunctionsJson(libJson).getOrThrow()
+        assertEquals(listOf("SLOT_XY", "SLOT_2"), reimported.map { it.name })
+    }
+
+    @Test
+    fun testDetectVariablesAndOrderedCallArgsSwapSafe() {
+        val body = listOf(
+            Command("VAR", mapOf("name" to "#200", "value" to "0")),
+            Command("RAPID", mapOf("x" to "{A}", "y" to "{B}")),
+            Command("FEED", mapOf("x" to "{A + STEP}", "z" to "{DEPTH}"))
+        )
+        val detected = com.example.core.FunctionIo.detectVariablesInCommands(body, listOf("A", "B", "STEP", "DEPTH"))
+        assertEquals(listOf("A", "B", "STEP", "DEPTH"), detected)
+
+        val fn = com.example.model.FunctionDef(
+            name = "SWAP_MOVE",
+            title = "Тест порядка и обмена",
+            params = listOf(
+                com.example.model.FunctionParam("A", "0", "Первый"),
+                com.example.model.FunctionParam("B", "0", "Второй")
+            ),
+            body = listOf(
+                Command("RAPID", mapOf("x" to "{A}", "y" to "{B}"))
+            )
+        )
+
+        // Pass caller's B into param #1 (A) and caller's A into param #2 (B)
+        val callCmd = com.example.core.FunctionIo.buildCallCommand(
+            fn = fn,
+            argValuesByParam = mapOf("A" to "B", "B" to "A"),
+            mode = "m98",
+            paramOrder = listOf("A", "B")
+        )
+        assertEquals("A,B", callCmd.params["arg_order"])
+        assertEquals("SWAP_MOVE(B, A) [m98]", com.example.core.FunctionIo.formatCallSignature(callCmd, fn))
+
+        val vars = listOf(UserVar("A", "10"), UserVar("B", "25"))
+        val (env, _) = FormulaEval.buildEnv(vars)
+        val tools = listOf(Tool(1, "End mill 3mm", 3.0, 200.0, 8000))
+        val gen = GCodeGenerator(
+            toolsList = tools,
+            variables = env,
+            functionsList = listOf(fn),
+            userVarDefs = vars
+        )
+        val gcode = gen.generate(listOf(callCmd))
+        val text = gcode.joinToString("\n")
+
+        // Verify caller var addresses are swapped properly: #1 = #101 (B), #2 = #100 (A)
+        val addrA = gen.varMap["A"]!!
+        val addrB = gen.varMap["B"]!!
+        assertTrue("Expected call comment SWAP_MOVE(B, A):\n$text", text.contains("(CALL SWAP_MOVE(B, A))"))
+        assertTrue("Expected param #1 bound to #$addrB (B):\n$text", text.contains("#1 = #$addrB (SWAP_MOVE.A = B)"))
+        assertTrue("Expected param #2 bound to #$addrA (A):\n$text", text.contains("#2 = #$addrA (SWAP_MOVE.B = A)"))
+        assertTrue("Expected M98 P9000:\n$text", text.contains("M98 P9000"))
+
+        // Verify unrolled mode ALSO evaluates swap strictly in caller scope (X=25, Y=10!)
+        val unrolled = GCodeGenerator(
+            toolsList = tools,
+            variables = env,
+            unrollLoops = true,
+            functionsList = listOf(fn),
+            userVarDefs = vars
+        ).generate(listOf(callCmd)).joinToString("\n")
+        assertTrue("Expected unrolled swap X25.000 Y10.000:\n$unrolled", unrolled.contains("X25.000 Y10.000"))
+    }
+
+    @Test
+    fun testDemoLoopWithInlineQuadCallResolvesLoopAndDeduplicatesPostamble() {
+        val vars = listOf(
+            UserVar("W", "60"),
+            UserVar("L", "100"),
+            UserVar("STEP", "5"),
+            UserVar("PASS", "{int(W / STEP) + 1}"),
+            UserVar("DEPTH", "-1")
+        )
+        val (env, _) = FormulaEval.buildEnv(vars)
+        val tools = listOf(
+            Tool(1, "End mill 3мм", 3.0, 200.0, 8000),
+            Tool(2, "Drill 5мм", 5.0, 100.0, 4000)
+        )
+        val quadFn = com.example.model.FunctionDef(
+            name = "QUAD",
+            title = "Квадрат",
+            params = listOf(
+                com.example.model.FunctionParam("X1", "0"),
+                com.example.model.FunctionParam("Y1", "0"),
+                com.example.model.FunctionParam("X2", "20"),
+                com.example.model.FunctionParam("Y2", "20"),
+                com.example.model.FunctionParam("Z", "-1"),
+                com.example.model.FunctionParam("F", "F")
+            ),
+            body = listOf(
+                Command("FEED", mapOf("x" to "{X1}", "y" to "{Y1}", "z" to "{Z}", "f" to "{F}")),
+                Command("FEED", mapOf("x" to "{X1}", "y" to "{Y2}", "z" to "{Z}", "f" to "{F}")),
+                Command("FEED", mapOf("x" to "{X2}", "y" to "{Y2}", "z" to "{Z}", "f" to "{F}")),
+                Command("FEED", mapOf("x" to "{X2}", "y" to "{Y1}", "z" to "{Z}", "f" to "{F}")),
+                Command("FEED", mapOf("x" to "{X1}", "y" to "{Y1}", "z" to "{Z}", "f" to "{F}"))
+            )
+        )
+        val preamble = listOf(
+            Command("UNITS_MM"),
+            Command("ABS"),
+            Command("PLANE_XY")
+        )
+        val postamble = listOf(
+            Command("SPIN", mapOf("on" to 0)),
+            Command("COOL", mapOf("on" to 0)),
+            Command("RAPID", mapOf("z" to 20.0)),
+            Command("END")
+        )
+        val callQuad = com.example.core.FunctionIo.buildCallCommand(
+            fn = quadFn,
+            argValuesByParam = mapOf(
+                "X1" to "20", "Y1" to "20", "X2" to "50", "Y2" to "50", "Z" to "-3", "F" to "500"
+            ),
+            mode = "inline",
+            paramOrder = listOf("X1", "Y1", "X2", "Y2", "Z", "F")
+        )
+        val program = listOf(
+            Command("TOOL", mapOf("tool" to 1)),
+            Command("RAPID", mapOf("z" to 5.0)),
+            Command("#", mapOf("text" to "Фрезерование кармана зигзагом")),
+            Command("VAR", mapOf("name" to "#200", "value" to "0")),
+            Command("LABEL", mapOf("name" to "LOOP")),
+            Command("RAPID", mapOf("x" to 0.0, "y" to "{#200 * STEP}")),
+            Command("FEED", mapOf("z" to "{DEPTH}", "f" to 150.0)),
+            Command("FEED", mapOf("x" to "{L}")),
+            Command("RAPID", mapOf("z" to 5.0)),
+            Command("VAR_ADD", mapOf("name" to "#200", "delta" to 1)),
+            Command("IF", mapOf("lhs" to "#200", "op" to "LT", "rhs" to "PASS", "target" to "LOOP")),
+            Command("TOOL", mapOf("tool" to 2)),
+            Command("RAPID", mapOf("x" to "{W / 2}", "y" to "{L / 2}")),
+            Command("RAPID", mapOf("z" to 1.0)),
+            Command("DRILL", mapOf("z" to -8.0, "r" to 1.0, "f" to 60.0)),
+            Command("CYCLE_CANCEL"),
+            Command("RAPID", mapOf("z" to 5.0)),
+            Command("RAPID", mapOf("x" to 20.0, "y" to 20.0, "z" to 10.0)),
+            callQuad,
+            Command("RAPID", mapOf("x" to 20.0, "y" to 20.0, "z" to 5.0)),
+            Command("RAPID", mapOf("x" to 0.0, "y" to 0.0, "z" to 10.0))
+        )
+
+        val gen = GCodeGenerator(
+            toolsList = tools,
+            variables = env,
+            preamble = preamble,
+            postamble = postamble,
+            unrollLoops = false,
+            functionsList = listOf(quadFn),
+            userVarDefs = vars
+        )
+        val gcode = gen.generate(program)
+        val text = gcode.joinToString("\n")
+
+        // No ERROR or missing LOOP warning
+        assertFalse("Unexpected LOOP error in G-code:\n$text", text.contains("ERROR:"))
+        assertFalse("Unexpected LOOP warning: ${gen.warnings}", gen.warnings.any { it.contains("LOOP") })
+        val loopN = gen.labelToN["LOOP"]!!
+        assertTrue("Expected IF to jump to LOOP N$loopN:\n$text", text.contains("IF [#200 LT #103] GOTO $loopN"))
+
+        // Postamble must NOT emit duplicate M5/M9/G0 Z20.000
+        assertEquals("M5 must appear exactly once:\n$text", 1, gcode.count { it.endsWith(" M5") })
+        assertEquals("M9 must appear exactly once:\n$text", 1, gcode.count { it.endsWith(" M9") })
+        assertEquals("G0 Z20.000 must appear exactly once:\n$text", 1, gcode.count { it.endsWith(" G0 Z20.000") })
+
+        // Simulating strictly from G-code must execute all 13 zigzag passes (Y=0..60) + QUAD
+        val sim = Simulator(toolsList = tools, stock = Stock(x = 120.0, y = 80.0, z = 15.0))
+        val trace = sim.traceFromGCode(gcode)
+        val cutPassesY = trace.segments
+            .filter { !it.rapid && kotlin.math.abs(it.x1 - 100.0) < 0.1 && kotlin.math.abs(it.x0 - 0.0) < 0.1 }
+            .map { kotlin.math.round(it.y1).toInt() }
+            .toSet()
+        assertEquals("Expected all 13 zigzag passes Y=0,5..60", (0..60 step 5).toSet(), cutPassesY)
+    }
+
+    @Test
+    fun testInlineFunctionWithSameLabelNameCalledTwiceAndMainLoopStayIsolated() {
+        val tools = listOf(Tool(1, "End mill 3mm", 3.0, 200.0, 8000))
+        val rowFn = com.example.model.FunctionDef(
+            name = "LINES",
+            title = "Повторяющиеся линии",
+            params = listOf(
+                com.example.model.FunctionParam("Y0", "0"),
+                com.example.model.FunctionParam("CNT", "2")
+            ),
+            body = listOf(
+                Command("VAR", mapOf("name" to "#210", "value" to "0")),
+                Command("LABEL", mapOf("name" to "LOOP")),
+                Command("RAPID", mapOf("x" to 0.0, "y" to "{Y0 + #210 * 2}")),
+                Command("FEED", mapOf("x" to 20.0, "z" to -1.0, "f" to 200.0)),
+                Command("RAPID", mapOf("z" to 5.0)),
+                Command("VAR_ADD", mapOf("name" to "#210", "delta" to 1)),
+                Command("IF", mapOf("lhs" to "#210", "op" to "LT", "rhs" to "CNT", "target" to "LOOP"))
+            )
+        )
+        val call1 = com.example.core.FunctionIo.buildCallCommand(rowFn, mapOf("Y0" to "10", "CNT" to "2"), "inline", listOf("Y0", "CNT"))
+        val call2 = com.example.core.FunctionIo.buildCallCommand(rowFn, mapOf("Y0" to "30", "CNT" to "2"), "inline", listOf("Y0", "CNT"))
+
+        val program = listOf(
+            Command("TOOL", mapOf("tool" to 1)),
+            Command("VAR", mapOf("name" to "#200", "value" to "0")),
+            Command("LABEL", mapOf("name" to "LOOP")),
+            Command("RAPID", mapOf("x" to 0.0, "y" to "{#200 * 5}")),
+            Command("FEED", mapOf("x" to 10.0, "z" to -1.0, "f" to 200.0)),
+            Command("VAR_ADD", mapOf("name" to "#200", "delta" to 1)),
+            Command("IF", mapOf("lhs" to "#200", "op" to "LT", "rhs" to 2, "target" to "LOOP")),
+            call1,
+            call2,
+            Command("END")
+        )
+
+        val gen = GCodeGenerator(toolsList = tools, variables = emptyMap(), functionsList = listOf(rowFn))
+        val gcode = gen.generate(program)
+        val text = gcode.joinToString("\n")
+        assertFalse("Unexpected ERROR in G-code:\n$text", text.contains("ERROR:"))
+        assertTrue("Unexpected missing-label warnings: ${gen.warnings}", gen.warnings.none { it.contains("не найдена") })
+
+        // Verify all 3 LOOP GOTO targets are distinct
+        val gotoTargets = Regex("GOTO\\s+(\\d+)").findAll(text).map { it.groupValues[1].toInt() }.toList()
+        assertEquals(3, gotoTargets.size)
+        assertEquals("All 3 LOOP targets must be distinct: $gotoTargets\n$text", 3, gotoTargets.toSet().size)
+
+        // Verify simulation cuts 2 main passes (Y=0,5) + 2 first call (Y=10,12) + 2 second call (Y=30,32)
+        val trace = Simulator(toolsList = tools, stock = Stock(x = 50.0, y = 50.0, z = 10.0)).traceFromGCode(gcode)
+        val cutYs = trace.segments.filter { !it.rapid && kotlin.math.abs(it.x1 - it.x0) > 5.0 }.map { kotlin.math.round(it.y1).toInt() }.toSet()
+        assertEquals(setOf(0, 5, 10, 12, 30, 32), cutYs)
+    }
+
+    @Test
+    fun testM98SubprogramWithNestedInlineLoopHasNoNCollision() {
+        val tools = listOf(Tool(1, "End mill 3mm", 3.0, 200.0, 8000))
+        val innerFn = com.example.model.FunctionDef(
+            name = "DOT",
+            title = "Два касания",
+            params = listOf(com.example.model.FunctionParam("X0", "0")),
+            body = listOf(
+                Command("VAR", mapOf("name" to "#220", "value" to "0")),
+                Command("LABEL", mapOf("name" to "LOOP")),
+                Command("RAPID", mapOf("x" to "{X0 + #220 * 2}", "y" to 40.0)),
+                Command("FEED", mapOf("z" to -2.0, "f" to 120.0)),
+                Command("RAPID", mapOf("z" to 5.0)),
+                Command("VAR_ADD", mapOf("name" to "#220", "delta" to 1)),
+                Command("IF", mapOf("lhs" to "#220", "op" to "LT", "rhs" to 2, "target" to "LOOP"))
+            )
+        )
+        val outerFn = com.example.model.FunctionDef(
+            name = "SUB_LOOP",
+            title = "Подпрограмма с циклом",
+            params = listOf(com.example.model.FunctionParam("Y0", "20")),
+            body = listOf(
+                Command("VAR", mapOf("name" to "#210", "value" to "0")),
+                Command("LABEL", mapOf("name" to "LOOP")),
+                Command("RAPID", mapOf("x" to 0.0, "y" to "{Y0 + #210 * 5}")),
+                Command("FEED", mapOf("x" to 15.0, "z" to -1.0, "f" to 200.0)),
+                Command("RAPID", mapOf("z" to 5.0)),
+                Command("VAR_ADD", mapOf("name" to "#210", "delta" to 1)),
+                Command("IF", mapOf("lhs" to "#210", "op" to "LT", "rhs" to 2, "target" to "LOOP")),
+                com.example.core.FunctionIo.buildCallCommand(innerFn, mapOf("X0" to "10"), "inline", listOf("X0"))
+            )
+        )
+
+        val program = listOf(
+            Command("TOOL", mapOf("tool" to 1)),
+            Command("VAR", mapOf("name" to "#200", "value" to "0")),
+            Command("LABEL", mapOf("name" to "LOOP")),
+            Command("RAPID", mapOf("x" to 0.0, "y" to "{#200 * 5}")),
+            Command("FEED", mapOf("x" to 10.0, "z" to -1.0, "f" to 200.0)),
+            Command("RAPID", mapOf("z" to 5.0)),
+            Command("VAR_ADD", mapOf("name" to "#200", "delta" to 1)),
+            Command("IF", mapOf("lhs" to "#200", "op" to "LT", "rhs" to 2, "target" to "LOOP")),
+            com.example.core.FunctionIo.buildCallCommand(outerFn, mapOf("Y0" to "20"), "m98", listOf("Y0")),
+            Command("END")
+        )
+
+        val gen = GCodeGenerator(toolsList = tools, variables = emptyMap(), functionsList = listOf(outerFn, innerFn))
+        val gcode = gen.generate(program)
+        val text = gcode.joinToString("\n")
+        assertFalse("Unexpected ERROR/token in G-code:\n$text", text.contains("ERROR:") || text.contains("@@"))
+
+        // All N numbers across main program AND O9000 subprogram must be strictly unique
+        val nNums = gcode.mapNotNull { Regex("^N(\\d+)\\b").find(it)?.groupValues?.get(1)?.toInt() }
+        assertEquals("Duplicate N numbers found in $nNums\n$text", nNums.size, nNums.toSet().size)
+
+        // Simulation must execute main loop (Y=0,5), M98 loop (Y=20,25), and nested inline loop (X=10,12 at Y=40)
+        val trace = Simulator(toolsList = tools, stock = Stock(x = 50.0, y = 50.0, z = 10.0)).traceFromGCode(gcode)
+        val horizYs = trace.segments.filter { !it.rapid && kotlin.math.abs(it.x1 - it.x0) > 5.0 }.map { kotlin.math.round(it.y1).toInt() }.toSet()
+        assertEquals(setOf(0, 5, 20, 25), horizYs)
+        val dotXs = trace.segments.filter { !it.rapid && kotlin.math.abs(it.y1 - 40.0) < 0.1 && it.z1 < -1.5 }.map { kotlin.math.round(it.x1).toInt() }.toSet()
+        assertEquals(setOf(10, 12), dotXs)
+    }
+
+    @Test
+    fun testParserIsolatesOverlappingNLabelsInSubprograms() {
+        val rawGcode = """
+            %
+            N0010 T1 M6
+            N0020 #200 = 0
+            N0030 (LABEL MAIN_LOOP)
+            N0040 G0 X0 Y[#200 * 5]
+            N0050 G1 X10 Z-1 F200
+            N0060 G0 Z5
+            N0070 #200 = [#200 + 1]
+            N0080 IF [#200 LT 2] GOTO 30
+            N0090 M98 P9000
+            N0100 M30
+            O9000
+            N0010 #210 = 0
+            N0020 G0 X0 Y[20 + #210 * 5]
+            N0030 G1 X15 Z-1 F200
+            N0040 G0 Z5
+            N0050 #210 = [#210 + 1]
+            N0060 IF [#210 LT 2] GOTO 20
+            N0070 M99
+            %
+        """.trimIndent()
+
+        val tools = listOf(Tool(1, "End mill 3mm", 3.0, 200.0, 8000))
+        val trace = Simulator(toolsList = tools, stock = Stock(x = 50.0, y = 50.0, z = 10.0))
+            .traceFromGCode(rawGcode.lines())
+        val horizYs = trace.segments.filter { !it.rapid && kotlin.math.abs(it.x1 - it.x0) > 5.0 }.map { kotlin.math.round(it.y1).toInt() }.toSet()
+        assertEquals(setOf(0, 5, 20, 25), horizYs)
+    }
 }

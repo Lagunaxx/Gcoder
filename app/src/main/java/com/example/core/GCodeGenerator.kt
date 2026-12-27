@@ -95,17 +95,21 @@ class GCodeGenerator(
     private fun resolveLabelPlaceholders(
         lines: MutableList<String>,
         scopeLabels: Map<String, Int>,
-        scopeName: String
+        scopeName: String,
+        labelPrefix: String,
+        fromIndex: Int = 0,
+        deferSubRef: Boolean = false
     ) {
-        val tokenRe = Regex("@@LABEL:([^@]+)@@")
-        for (idx in lines.indices) {
+        val tokenRe = Regex("@@LABEL:${Regex.escape(labelPrefix)}::([^@]+)@@")
+        val start = fromIndex.coerceIn(0, lines.size)
+        for (idx in start until lines.size) {
             val line = lines[idx]
-            if (!line.contains("@@LABEL:")) continue
+            if (!line.contains("@@LABEL:${labelPrefix}::")) continue
             val replaced = tokenRe.replace(line) { m ->
                 val targetName = m.groupValues[1]
                 val resolvedN = scopeLabels[targetName]
                 if (resolvedN != null) {
-                    resolvedN.toString()
+                    if (deferSubRef) "@@SUBREF:$resolvedN@@" else resolvedN.toString()
                 } else {
                     val msg = if (scopeName.isEmpty()) {
                         "Метка '$targetName' не найдена"
@@ -182,12 +186,23 @@ class GCodeGenerator(
 
         val ref = intArrayOf(10)
         val state = doubleArrayOf(0.0, 0.0, 0.0) // modal x, y, z
-        val subPrograms = mutableMapOf<Int, List<String>>()
+        data class PendingSubprogram(
+            val header: String,
+            val bodyLines: MutableList<String>,
+            val scopeLabels: Map<String, Int>,
+            val scopeName: String,
+            val labelPrefix: String
+        )
+        val pendingSubPrograms = mutableMapOf<Int, PendingSubprogram>()
         var nextSubNum = 9000
         var curCmdIdx = -1
         var callCounter = 0
 
         val mainLabels = LinkedHashMap<String, Int>()
+        var postSpindleOff = false
+        var postCoolantOff = false
+        var postRetracted = false
+        var inPostamble = false
 
         fun emitCommand(
             cmd: Command,
@@ -196,7 +211,8 @@ class GCodeGenerator(
             scopeLabels: MutableMap<String, Int>,
             labelPrefix: String,
             cmdIdx: Int,
-            allowSubprograms: Boolean
+            allowSubprograms: Boolean,
+            deferSubRef: Boolean = false
         ) {
             val m = cmd.mnemonic
             val p = cmd.params
@@ -232,13 +248,13 @@ class GCodeGenerator(
                     val rhsRaw = p["rhs"] ?: "0"
                     val lhsStr = fmtExpr(lhsRaw)
                     val rhsStr = fmtExpr(rhsRaw)
-                    emitLine(targetOut, targetRef, "IF [$lhsStr $op $rhsStr] GOTO @@LABEL:$tgt@@", cmdIdx)
+                    emitLine(targetOut, targetRef, "IF [$lhsStr $op $rhsStr] GOTO @@LABEL:$labelPrefix::$tgt@@", cmdIdx)
                     return
                 }
                 "GOTO" -> {
                     hasIfOrGoto = true
                     val tgt = p["target"]?.toString()?.trim().orEmpty()
-                    emitLine(targetOut, targetRef, "GOTO @@LABEL:$tgt@@", cmdIdx)
+                    emitLine(targetOut, targetRef, "GOTO @@LABEL:$labelPrefix::$tgt@@", cmdIdx)
                     return
                 }
                 "VAR" -> {
@@ -288,77 +304,92 @@ class GCodeGenerator(
 
                     callCounter++
                     val callId = callCounter
-                    val fnParams = LinkedHashMap<String, Any>()
-                    for (prm in fn.params) {
-                        val pkey = "p_${prm.name}"
-                        fnParams[prm.name] = p[pkey] ?: prm.defaultVal
-                    }
+                    val orderedArgs = FunctionIo.orderedCallArgs(cmd, fn)
+                    val callSig = FunctionIo.formatCallSignature(cmd, fn, includeMode = false)
 
-                    // Allocate dedicated local parameter addresses in #300..#399 range
-                    // or use local aliases pointing to #500+ to avoid collisions
+                    // Save caller scope so ALL arguments are evaluated strictly in caller scope
+                    // (fixes swapping bugs like f(a=b, b=a) and nested local address collisions).
                     val savedAliases = curLocalAliases
                     val savedVars = curLiveVars.toMap()
-                    val newAliases = curLocalAliases.toMutableMap()
+                    val usedAddrs = mutableSetOf<Int>()
+                    usedAddrs.addAll(varMap.values)
+                    savedAliases.values.forEach { a ->
+                        a.removePrefix("#").toIntOrNull()?.let { usedAddrs.add(it) }
+                    }
                     var localAddr = 1
                     fun nextLocalAddr(): String {
-                        val used = varMap.values.toSet()
-                        while (localAddr in used) localAddr++
+                        while (localAddr in usedAddrs) localAddr++
                         val s = "#$localAddr"
+                        usedAddrs.add(localAddr)
                         localAddr++
                         return s
                     }
 
+                    val newAliases = savedAliases.toMutableMap()
+                    val calleeVars = savedVars.toMutableMap()
+                    data class BoundArg(val paramName: String, val rawArg: String, val addr: String, val expr: String, val value: Double)
+                    val boundArgs = mutableListOf<BoundArg>()
+
+                    for ((paramName, rawArg) in orderedArgs) {
+                        val addr = nextLocalAddr()
+                        val expr = fmtExpr(rawArg)
+                        val v = n(rawArg)
+                        boundArgs.add(BoundArg(paramName, rawArg, addr, expr, v))
+                        newAliases[paramName] = addr
+                        newAliases["#$paramName"] = addr
+                        calleeVars[addr] = v
+                        calleeVars[paramName] = v
+                        calleeVars["#$paramName"] = v
+                    }
+
                     if (mode == "m98") {
                         val subNum = nextSubNum++
-                        val subLines = mutableListOf("O%04d (function: %s)".format(Locale.US, subNum, fnName))
+                        val subHeader = "O%04d (function: %s(%s))".format(
+                            Locale.US,
+                            subNum,
+                            fnName,
+                            fn.params.joinToString(", ") { it.name }
+                        )
+                        val subLines = mutableListOf<String>()
                         val subRef = intArrayOf(10)
                         val subLabels = LinkedHashMap<String, Int>()
+                        val subPrefix = "${fnName}_"
 
-                        // Pass arguments right before M98 call so caller vars are in scope
-                        for (prm in fn.params) {
-                            val addr = nextLocalAddr()
-                            val expr = fmtExpr(fnParams[prm.name])
-                            emitLine(targetOut, targetRef, "$addr = $expr (${fnName}.${prm.name})", cmdIdx)
-                            newAliases[prm.name] = addr
-                            newAliases["#${prm.name}"] = addr
-                            val v = n(fnParams[prm.name])
-                            curLiveVars[addr] = v
-                            curLiveVars[prm.name] = v
-                            curLiveVars["#${prm.name}"] = v
+                        targetOut.add("(CALL $callSig)")
+                        if (cmdIdx >= 0) cmdToGLines.getOrPut(cmdIdx) { mutableListOf() }.add(targetOut.size - 1)
+                        // Pass arguments in exact declared order right before M98 call
+                        for (b in boundArgs) {
+                            emitLine(targetOut, targetRef, "${b.addr} = ${b.expr} (${fnName}.${b.paramName} = ${b.rawArg})", cmdIdx)
                         }
                         emitLine(targetOut, targetRef, "M98 P%04d".format(Locale.US, subNum), cmdIdx)
 
                         curLocalAliases = newAliases
+                        curLiveVars = calleeVars
                         fml.vars = curLiveVars
                         for (bc in fn.body) {
-                            emitCommand(bc, subLines, subRef, subLabels, "${fnName}_", -1, allowSubprograms = false)
+                            emitCommand(bc, subLines, subRef, subLabels, subPrefix, -1, allowSubprograms = false, deferSubRef = true)
                         }
                         emitLine(subLines, subRef, "M99", -1)
-                        resolveLabelPlaceholders(subLines, subLabels, fnName)
-                        subPrograms[subNum] = subLines
+                        resolveLabelPlaceholders(subLines, subLabels, fnName, subPrefix, fromIndex = 0, deferSubRef = true)
+                        pendingSubPrograms[subNum] = PendingSubprogram(subHeader, subLines, subLabels, fnName, subPrefix)
                     } else {
-                        targetOut.add("(CALL_FUNC $fnName inline begin)")
+                        targetOut.add("(CALL_FUNC $callSig inline begin)")
                         if (cmdIdx >= 0) cmdToGLines.getOrPut(cmdIdx) { mutableListOf() }.add(targetOut.size - 1)
-                        for (prm in fn.params) {
-                            val addr = nextLocalAddr()
-                            val expr = fmtExpr(fnParams[prm.name])
-                            if (!unrollLoops) {
-                                emitLine(targetOut, targetRef, "$addr = $expr (${fnName}.${prm.name})", cmdIdx)
+                        if (!unrollLoops) {
+                            for (b in boundArgs) {
+                                emitLine(targetOut, targetRef, "${b.addr} = ${b.expr} (${fnName}.${b.paramName} = ${b.rawArg})", cmdIdx)
                             }
-                            newAliases[prm.name] = addr
-                            newAliases["#${prm.name}"] = addr
-                            val v = n(fnParams[prm.name])
-                            curLiveVars[addr] = v
-                            curLiveVars[prm.name] = v
-                            curLiveVars["#${prm.name}"] = v
                         }
                         val fnLabels = LinkedHashMap<String, Int>()
+                        val fnPrefix = "F${callId}_${fnName}_"
+                        val fnStartIdx = targetOut.size
                         curLocalAliases = newAliases
+                        curLiveVars = calleeVars
                         fml.vars = curLiveVars
                         for (bc in fn.body) {
-                            emitCommand(bc, targetOut, targetRef, fnLabels, "F${callId}_${fnName}_", cmdIdx, allowSubprograms = false)
+                            emitCommand(bc, targetOut, targetRef, fnLabels, fnPrefix, cmdIdx, allowSubprograms = false, deferSubRef = deferSubRef)
                         }
-                        resolveLabelPlaceholders(targetOut, fnLabels, fnName)
+                        resolveLabelPlaceholders(targetOut, fnLabels, fnName, fnPrefix, fromIndex = fnStartIdx, deferSubRef = deferSubRef)
                         targetOut.add("(CALL_FUNC $fnName inline end)")
                         if (cmdIdx >= 0) cmdToGLines.getOrPut(cmdIdx) { mutableListOf() }.add(targetOut.size - 1)
                     }
@@ -632,9 +663,11 @@ class GCodeGenerator(
                 "TOOLCOMP_M" -> { emitLine(targetOut, targetRef, "G44 H${i(p["h"] ?: 1)}", cmdIdx); return }
                 "STOP" -> { emitLine(targetOut, targetRef, "M${if (i(p["optional"] ?: 0) != 0) "1" else "0"}", cmdIdx); return }
                 "END" -> {
-                    emitLine(targetOut, targetRef, "M5", cmdIdx)
-                    emitLine(targetOut, targetRef, "M9", cmdIdx)
-                    emitLine(targetOut, targetRef, "G0 Z%.3f".format(Locale.US, maxOf(state[2], 5.0)), cmdIdx)
+                    if (!inPostamble || !postSpindleOff) emitLine(targetOut, targetRef, "M5", cmdIdx)
+                    if (!inPostamble || !postCoolantOff) emitLine(targetOut, targetRef, "M9", cmdIdx)
+                    if (!inPostamble || !postRetracted) {
+                        emitLine(targetOut, targetRef, "G0 Z%.3f".format(Locale.US, maxOf(state[2], 5.0)), cmdIdx)
+                    }
                     emitLine(targetOut, targetRef, "M30", cmdIdx)
                     return
                 }
@@ -713,28 +746,56 @@ class GCodeGenerator(
             }
         }
 
-        // 4. Postamble (skip redundant END/M30 if last command already emitted END)
+        // 4. Postamble (skip redundant END/M30/M5/M9/retract)
         val mainEnded = commands.lastOrNull()?.mnemonic == "END"
+        inPostamble = true
         for (c in postamble) {
-            if (mainEnded && (c.mnemonic == "END" || c.mnemonic == "SPIN" || c.mnemonic == "COOL")) {
+            if (mainEnded && (c.mnemonic == "END" || c.mnemonic == "SPIN" || c.mnemonic == "COOL" || c.mnemonic == "RAPID")) {
                 continue
             }
             curCmdIdx = -1
             emitCommand(c, out, ref, mainLabels, "", -1, allowSubprograms = true)
+            when (c.mnemonic) {
+                "SPIN" -> if (i(c.params["on"] ?: 1) == 0) postSpindleOff = true
+                "COOL" -> if (i(c.params["on"] ?: 1) == 0) postCoolantOff = true
+                "RAPID" -> if (hasParam(c.params, "z") && n(c.params["z"]) >= 5.0) postRetracted = true
+            }
         }
+        inPostamble = false
 
-        // 5. Pass 2: resolve ALL label references to exact N sequence numbers
-        resolveLabelPlaceholders(out, mainLabels, "")
+        // 5. Pass 2: resolve ALL main-scope label references to exact N sequence numbers
+        resolveLabelPlaceholders(out, mainLabels, "", "", fromIndex = 0)
 
         if (hasIfOrGoto && !unrollLoops) {
             warnings.add("Примечание Mach3: стандартный Mach3 не поддерживает циклы IF/GOTO напрямую — включите «Развернуть IF/GOTO» перед запуском на станке.")
         }
 
-        // 6. Subprograms
-        if (subPrograms.isNotEmpty()) {
+        // 6. Subprograms (shifted strictly above main program's highest N sequence number)
+        if (pendingSubPrograms.isNotEmpty()) {
             out.add("(----- subprograms -----)")
-            for (key in subPrograms.keys.sorted()) {
-                out.addAll(subPrograms[key]!!)
+            var nextSubN = ((ref[0] + 99) / 100) * 100 + 100
+            val leadingNRe = Regex("^N(\\d+)(\\s.*)?$")
+            val subRefRe = Regex("@@SUBREF:(\\d+)@@")
+            for (key in pendingSubPrograms.keys.sorted()) {
+                val sub = pendingSubPrograms[key]!!
+                val shift = nextSubN - 10
+                var maxLocalN = nextSubN
+                val shiftedLines = sub.bodyLines.map { rawLine ->
+                    val nm = leadingNRe.matchEntire(rawLine)
+                    val withShiftedN = if (nm != null) {
+                        val nVal = nm.groupValues[1].toInt() + shift
+                        if (nVal > maxLocalN) maxLocalN = nVal
+                        "N%04d%s".format(Locale.US, nVal, nm.groupValues[2])
+                    } else {
+                        rawLine
+                    }
+                    subRefRe.replace(withShiftedN) { rm ->
+                        (rm.groupValues[1].toInt() + shift).toString()
+                    }
+                }
+                out.add(sub.header)
+                out.addAll(shiftedLines)
+                nextSubN = ((maxLocalN + 10 + 99) / 100) * 100 + 100
             }
         }
 

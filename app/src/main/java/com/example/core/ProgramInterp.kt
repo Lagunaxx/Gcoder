@@ -69,16 +69,15 @@ class ProgramInterp(
 
         val saved = vars.toMap()
         val local = vars.toMutableMap()
+        val callerEval = FormulaEval(saved, useDegreesForTrig = useDegreesForTrig)
+        val orderedArgs = FunctionIo.orderedCallArgs(Command("CALL_FUNC", params), fn)
 
-        for (prm in fn.params) {
-            val pkey = "p_${prm.name}"
-            val raw = params[pkey] ?: prm.defaultVal
-            val fe = FormulaEval(local, useDegreesForTrig = useDegreesForTrig)
-            val v = fe.resolveNumber(raw)
-            val full = "#FN_${fn.name}_${prm.name}"
+        for ((paramName, rawVal) in orderedArgs) {
+            val v = callerEval.resolveNumber(rawVal)
+            val full = "#FN_${fn.name}_${paramName}"
             local[full] = v
-            local["#" + prm.name] = v
-            local[prm.name] = v
+            local["#$paramName"] = v
+            local[paramName] = v
         }
 
         val subLabels = mutableMapOf<String, Int>()
@@ -216,7 +215,7 @@ class ProgramInterp(
                 "SUB_CALL" -> {
                     val rawName = p["name"]?.toString()?.trim() ?: "1000"
                     val cleanNum = rawName.toIntOrNull()?.toString() ?: rawName
-                    val repeat = ((p["repeat"] as? Number)?.toInt() ?: rawName.toIntOrNull()?.let { 1 } ?: 1).coerceAtLeast(1)
+                    val repeat = ((p["repeat"] as? Number)?.toInt() ?: p["repeat"]?.toString()?.trim()?.toIntOrNull() ?: 1).coerceAtLeast(1)
                     var target: Int? = null
                     for (cand in listOf("O$cleanNum", "O$rawName", "L$cleanNum", "L$rawName", "SUB_$rawName", rawName)) {
                         if (cand in labels) {

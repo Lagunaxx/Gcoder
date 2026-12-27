@@ -21,8 +21,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.example.core.CommandsDef
+import com.example.core.FunctionIo
 import com.example.model.Command
 import com.example.model.FunctionDef
+import com.example.model.UserVar
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -30,6 +32,7 @@ fun CommandDialog(
     initialCommand: Command? = null,
     functions: List<FunctionDef> = emptyList(),
     knownVariables: Map<String, Double> = emptyMap(),
+    projectVariables: List<UserVar> = emptyList(),
     onDismiss: () -> Unit,
     onConfirm: (Command) -> Unit
 ) {
@@ -39,6 +42,14 @@ fun CommandDialog(
         mutableStateMapOf<String, String>().apply {
             initialCommand?.params?.forEach { (k, v) ->
                 put(k, v.toString())
+            }
+        }
+    }
+    var callMode by remember { mutableStateOf(initialCommand?.params?.get("mode")?.toString()?.lowercase() ?: "inline") }
+    val callArgValues = remember {
+        mutableStateMapOf<String, String>().apply {
+            initialCommand?.params?.forEach { (k, v) ->
+                if (k.startsWith("p_")) put(k.removePrefix("p_"), v.toString())
             }
         }
     }
@@ -85,6 +96,13 @@ fun CommandDialog(
                     onValueChange = { searchQuery = it },
                     placeholder = { Text("Поиск команды (G0, сверление, шпиндель...)", fontSize = 12.sp) },
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = Color(0xFF94A3B8)) },
+                    trailingIcon = if (searchQuery.isNotEmpty()) {
+                        {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Default.Clear, contentDescription = "Очистить поиск", tint = Color(0xFF94A3B8))
+                            }
+                        }
+                    } else null,
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -105,41 +123,62 @@ fun CommandDialog(
                             it.group.contains(searchQuery, ignoreCase = true)
                 }
 
-                ScrollableTabRow(
-                    selectedTabIndex = filteredDefs.indexOfFirst { it.mnemonic == selectedMnemonic }.coerceAtLeast(0),
-                    edgePadding = 0.dp,
-                    containerColor = Color(0xFF0F172A),
-                    contentColor = Color(0xFF38BDF8),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(44.dp)
-                ) {
-                    filteredDefs.forEach { def ->
-                        val isSelected = def.mnemonic == selectedMnemonic
-                        Tab(
-                            selected = isSelected,
-                            onClick = {
-                                selectedMnemonic = def.mnemonic
-                                // Populate default params only for REQUIRED (non-optional) params.
-                                // Optional axes stay empty so they are omitted in generated G-code.
-                                def.params.forEach { p ->
-                                    if (!paramValues.containsKey(p.name)) {
-                                        paramValues[p.name] = if (CommandsDef.isOptionalParam(def.mnemonic, p.name)) {
-                                            ""
-                                        } else {
-                                            p.defaultVal.toString()
+                if (filteredDefs.isEmpty()) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp),
+                        color = Color(0xFF0F172A),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "Команда не найдена",
+                                color = Color(0xFF94A3B8),
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                } else {
+                    val selectedIndex = filteredDefs
+                        .indexOfFirst { it.mnemonic == selectedMnemonic }
+                        .coerceIn(0, filteredDefs.lastIndex)
+                    ScrollableTabRow(
+                        selectedTabIndex = selectedIndex,
+                        edgePadding = 0.dp,
+                        containerColor = Color(0xFF0F172A),
+                        contentColor = Color(0xFF38BDF8),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp)
+                    ) {
+                        filteredDefs.forEach { def ->
+                            val isSelected = def.mnemonic == selectedMnemonic
+                            Tab(
+                                selected = isSelected,
+                                onClick = {
+                                    selectedMnemonic = def.mnemonic
+                                    // Populate default params only for REQUIRED (non-optional) params.
+                                    // Optional axes stay empty so they are omitted in generated G-code.
+                                    def.params.forEach { p ->
+                                        if (!paramValues.containsKey(p.name)) {
+                                            paramValues[p.name] = if (CommandsDef.isOptionalParam(def.mnemonic, p.name)) {
+                                                ""
+                                            } else {
+                                                p.defaultVal.toString()
+                                            }
                                         }
                                     }
+                                },
+                                text = {
+                                    Text(
+                                        text = def.mnemonic,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                        fontSize = 12.sp
+                                    )
                                 }
-                            },
-                            text = {
-                                Text(
-                                    text = def.mnemonic,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                    fontSize = 12.sp
-                                )
-                            }
-                        )
+                            )
+                        }
                     }
                 }
 
@@ -185,9 +224,9 @@ fun CommandDialog(
                             )
                         )
                     } else if (selectedMnemonic == "CALL_FUNC") {
-                        // Function Picker
+                        // Function Picker + Ordered Argument Binding
                         Text("Выберите функцию:", color = Color(0xFF94A3B8), fontSize = 12.sp)
-                        val selectedFnName = paramValues["name"] ?: functions.firstOrNull()?.name ?: ""
+                        val selectedFnName = paramValues["name"]?.takeIf { it.isNotBlank() } ?: functions.firstOrNull()?.name ?: ""
 
                         var expandedFn by remember { mutableStateOf(false) }
                         ExposedDropdownMenuBox(
@@ -210,11 +249,12 @@ fun CommandDialog(
                             ) {
                                 functions.forEach { fn ->
                                     DropdownMenuItem(
-                                        text = { Text("${fn.name} — ${fn.title}") },
+                                        text = { Text("${fn.name}(${fn.params.joinToString(", ") { it.name }}) — ${fn.title}") },
                                         onClick = {
                                             paramValues["name"] = fn.name
+                                            callArgValues.clear()
                                             fn.params.forEach { p ->
-                                                paramValues["p_${p.name}"] = p.defaultVal
+                                                callArgValues[p.name] = p.defaultVal
                                             }
                                             expandedFn = false
                                         }
@@ -225,20 +265,25 @@ fun CommandDialog(
 
                         val activeFn = functions.find { it.name == selectedFnName }
                         if (activeFn != null) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text("Параметры функции:", color = Color(0xFF38BDF8), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            activeFn.params.forEach { prm ->
-                                val pkey = "p_${prm.name}"
-                                OutlinedTextField(
-                                    value = paramValues[pkey] ?: prm.defaultVal,
-                                    onValueChange = { paramValues[pkey] = it },
-                                    label = { Text("${prm.name} (${prm.description})") },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 4.dp),
-                                    colors = OutlinedTextFieldDefaults.colors(focusedTextColor = Color.White, unfocusedTextColor = Color.White)
-                                )
+                            LaunchedEffect(activeFn.name) {
+                                activeFn.params.forEach { p ->
+                                    if (!callArgValues.containsKey(p.name)) {
+                                        callArgValues[p.name] = p.defaultVal
+                                    }
+                                }
                             }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OrderedCallArgsEditor(
+                                fn = activeFn,
+                                argValues = callArgValues,
+                                mode = callMode,
+                                onModeChange = { callMode = it },
+                                projectVariables = projectVariables,
+                                evaluatedVars = knownVariables
+                            )
+                        } else {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text("Функция не выбрана или библиотека пуста.", color = Color(0xFFF87171), fontSize = 12.sp)
                         }
                     } else {
                         cmdDef?.params?.forEach { p ->
@@ -347,6 +392,29 @@ fun CommandDialog(
                     Spacer(modifier = Modifier.width(8.dp))
                     Button(
                         onClick = {
+                            if (selectedMnemonic == "CALL_FUNC") {
+                                val selectedFnName = paramValues["name"]?.takeIf { it.isNotBlank() } ?: functions.firstOrNull()?.name ?: ""
+                                val activeFn = functions.find { it.name == selectedFnName }
+                                if (activeFn != null) {
+                                    onConfirm(
+                                        FunctionIo.buildCallCommand(
+                                            fn = activeFn,
+                                            argValuesByParam = callArgValues.toMap(),
+                                            mode = callMode,
+                                            paramOrder = activeFn.params.map { it.name }
+                                        )
+                                    )
+                                } else {
+                                    val fallbackParams = LinkedHashMap<String, Any>()
+                                    fallbackParams["name"] = selectedFnName
+                                    fallbackParams["mode"] = callMode
+                                    callArgValues.forEach { (k, v) ->
+                                        if (v.isNotBlank()) fallbackParams["p_$k"] = v.trim()
+                                    }
+                                    onConfirm(Command("CALL_FUNC", fallbackParams, commentText))
+                                }
+                                return@Button
+                            }
                             val finalParams = mutableMapOf<String, Any>()
                             if (selectedMnemonic == "#") {
                                 finalParams["text"] = commentText
@@ -370,11 +438,6 @@ fun CommandDialog(
                                             finalParams[p.name] = num ?: strVal
                                         }
                                         else -> finalParams[p.name] = strVal
-                                    }
-                                }
-                                if (selectedMnemonic == "CALL_FUNC") {
-                                    paramValues.forEach { (k, v) ->
-                                        if (v.isNotBlank()) finalParams[k] = v.trim()
                                     }
                                 }
                             }

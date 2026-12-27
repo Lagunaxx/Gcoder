@@ -1,6 +1,7 @@
 package com.example.core
 
 import com.example.model.Command
+import com.example.model.UserVar
 import java.util.Locale
 import java.util.regex.Pattern
 
@@ -41,20 +42,39 @@ class GCodeParser {
         val warnings: List<String>,
         /** For each returned Command index, the 0-based line index in the original G-code text. */
         val cmdToSourceLine: List<Int>,
-        /** Maps numeric N-label -> label name ("L160") */
-        val nLabels: Map<Int, String>
+        /** Maps numeric N-label -> label name ("L160" or restored "LOOP") */
+        val nLabels: Map<Int, String>,
+        /** Named user variables recovered from `(Var map: ...)` and initial `#xxx = ...` lines */
+        val extractedVars: List<UserVar> = emptyList(),
+        /** Mapping `#100` -> `W` recovered from header comment */
+        val recoveredVarMap: Map<String, String> = emptyMap()
     )
 
     fun parse(text: String): Pair<List<Command>, List<String>> {
-        val res = parseDetailed(text)
+        val res = parseDetailed(text, restoreFriendlyNames = false)
         return Pair(res.commands, res.warnings)
     }
 
-    fun parseDetailed(text: String): ParseResult {
+    /**
+     * Reverse-translates raw Mach3 G-code into clean, human-readable pseudocode:
+     * - Emits LABEL only for lines actually referenced by IF/GOTO or explicit `(LABEL name)` comments
+     * - Restores original label names (e.g. `LOOP` instead of `L160`)
+     * - Restores named variables from `(Var map: #100=W, ...)` when present
+     * - Skips generator boilerplate header comments
+     * - Preserves omitted modal axes
+     */
+    fun parseForPseudocode(text: String): ParseResult {
+        return parseDetailed(text, restoreFriendlyNames = true)
+    }
+
+    fun parseDetailed(text: String, restoreFriendlyNames: Boolean = false): ParseResult {
         val commands = mutableListOf<Command>()
         val warnings = mutableListOf<String>()
         val cmdToSourceLine = mutableListOf<Int>()
         val nLabels = LinkedHashMap<Int, String>()
+        val recoveredVarMap = LinkedHashMap<String, String>() // "#100" -> "W"
+        val extractedVars = mutableListOf<UserVar>()
+        val extractedVarNames = mutableSetOf<String>()
 
         fun emit(cmd: Command, lineIdx: Int) {
             commands.add(cmd)
@@ -68,24 +88,137 @@ class GCodeParser {
         val addP = Pattern.compile("^\\[\\s*(#\\d+|#<[A-Za-z_]\\w*>)\\s*\\+\\s*(.+?)\\s*\\]$")
         val ifP = Pattern.compile("^IF\\s*\\[(.*)\\]\\s*GOTO\\s*N?\\s*(\\d+)\\s*$", Pattern.CASE_INSENSITIVE)
         val gotoP = Pattern.compile("^GOTO\\s*N?\\s*(\\d+)\\s*$", Pattern.CASE_INSENSITIVE)
+        val labelCommentP = Pattern.compile("^LABEL\\s+([A-Za-z0-9_]+)$", Pattern.CASE_INSENSITIVE)
+        val varMapCommentP = Pattern.compile("^Var\\s+map\\s*:\\s*(.+)$", Pattern.CASE_INSENSITIVE)
+        val hashTokenRe = Regex("#(\\d+)")
 
         val lines = text.lines()
 
-        // First pass: collect all N-numbers present anywhere in the file
+        // First pass: collect referenced N-targets, explicit (LABEL name) annotations, and (Var map: ...)
+        // Tracked per scope ("" = main program, "O9000" = subprogram) so overlapping N numbers never collide.
+        val referencedNsByScope = mutableMapOf<String, MutableSet<Int>>()
+        val customLabelsByScope = mutableMapOf<String, MutableMap<Int, String>>()
+        val allNs = mutableSetOf<Int>()
+        var pass1Scope = ""
+
         for (rawLine in lines) {
             var line = rawLine.trim()
             val semiIdx = line.indexOf(';')
             if (semiIdx >= 0) line = line.substring(0, semiIdx).trim()
-            line = commentP.matcher(line).replaceAll("").trim()
-            val nm = leadingNP.matcher(line)
-            if (nm.matches()) {
-                val num = nm.group(1)?.toIntOrNull() ?: continue
-                nLabels[num] = "L$num"
+
+            // Extract comments for LABEL and Var map metadata
+            val cm = commentP.matcher(line)
+            val comments = mutableListOf<String>()
+            while (cm.find()) {
+                val cText = cm.group(1)?.trim().orEmpty()
+                if (cText.isNotEmpty()) comments.add(cText)
             }
+            var codeOnly = commentP.matcher(line).replaceAll(" ").trim()
+
+            if (restoreFriendlyNames) {
+                for (c in comments) {
+                    val vmm = varMapCommentP.matcher(c)
+                    if (vmm.matches()) {
+                        val entries = vmm.group(1)?.split(",") ?: emptyList()
+                        for (e in entries) {
+                            val parts = e.split("=", limit = 2)
+                            if (parts.size == 2) {
+                                val hash = parts[0].trim()
+                                val name = parts[1].trim()
+                                if (hash.startsWith("#") && name.isNotEmpty()) {
+                                    recoveredVarMap[hash] = name
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val om1 = leadingOP.matcher(codeOnly)
+            if (om1.matches()) {
+                val oNum = om1.group(1)?.toIntOrNull() ?: 0
+                pass1Scope = "O$oNum"
+                codeOnly = om1.group(2)?.trim().orEmpty()
+            }
+
+            val scopeRefNs = referencedNsByScope.getOrPut(pass1Scope) { mutableSetOf() }
+            val scopeCustom = customLabelsByScope.getOrPut(pass1Scope) { mutableMapOf() }
+
+            val nm = leadingNP.matcher(codeOnly)
+            if (nm.matches()) {
+                val num = nm.group(1)?.toIntOrNull()
+                val rest = nm.group(2)?.trim().orEmpty()
+                if (num != null) {
+                    if (pass1Scope.isEmpty()) allNs.add(num)
+                    if (restoreFriendlyNames && rest.isEmpty() && comments.size == 1) {
+                        val lcm = labelCommentP.matcher(comments[0])
+                        if (lcm.matches()) {
+                            scopeCustom[num] = lcm.group(1)?.trim().orEmpty()
+                        }
+                    }
+                    // Scan jump targets inside remainder
+                    val im = ifP.matcher(rest)
+                    if (im.matches()) {
+                        im.group(2)?.toIntOrNull()?.let { scopeRefNs.add(it) }
+                    } else {
+                        val gm = gotoP.matcher(rest)
+                        if (gm.matches()) {
+                            gm.group(1)?.toIntOrNull()?.let { scopeRefNs.add(it) }
+                        }
+                    }
+                }
+            } else {
+                val im = ifP.matcher(codeOnly)
+                if (im.matches()) {
+                    im.group(2)?.toIntOrNull()?.let { scopeRefNs.add(it) }
+                } else {
+                    val gm = gotoP.matcher(codeOnly)
+                    if (gm.matches()) {
+                        gm.group(1)?.toIntOrNull()?.let { scopeRefNs.add(it) }
+                    }
+                }
+            }
+        }
+
+        val mainCustomLabels = customLabelsByScope[""].orEmpty()
+        val mainCustomLabelNames = mainCustomLabels.values.toSet()
+        for (num in allNs) {
+            nLabels[num] = mainCustomLabels[num] ?: "L$num"
+        }
+
+        fun restoreVarNames(expr: String): String {
+            if (!restoreFriendlyNames || recoveredVarMap.isEmpty()) return expr
+            // Replace longest keys first (#100 before #10)
+            return hashTokenRe.replace(expr) { m ->
+                val key = m.value
+                recoveredVarMap[key] ?: key
+            }
+        }
+
+        fun resolveTargetLabelName(targetNum: Int, scope: String): String {
+            val custom = customLabelsByScope[scope]?.get(targetNum)
+            if (scope.isEmpty()) {
+                return if (restoreFriendlyNames) (custom ?: "L$targetNum") else "L$targetNum"
+            }
+            return if (restoreFriendlyNames && custom != null) {
+                if (custom in mainCustomLabelNames) "${scope}_$custom" else custom
+            } else {
+                "${scope}_L$targetNum"
+            }
+        }
+
+        fun isBoilerplateComment(c: String): Boolean {
+            if (!restoreFriendlyNames) return false
+            val low = c.lowercase(Locale.ROOT)
+            return low.startsWith("generated by ") ||
+                low.startsWith("var map:") ||
+                low.startsWith("----- subprograms") ||
+                low.startsWith("tool: ")
         }
 
         var modalMotion: String? = null
         var insideSubprogram = false
+        var currentScope = ""
         var sawMainEnd = false
 
         for ((lineIdx, rawLine) in lines.withIndex()) {
@@ -109,20 +242,25 @@ class GCodeParser {
             val cm = commentP.matcher(line)
             while (cm.find()) {
                 val cText = cm.group(1)?.trim().orEmpty()
-                if (cText.isNotEmpty()) inlineComments.add(cText)
+                if (cText.isNotEmpty() && !isBoilerplateComment(cText)) {
+                    inlineComments.add(cText)
+                }
             }
             line = commentP.matcher(line).replaceAll(" ").trim()
-            if (!trailingComment.isNullOrEmpty()) inlineComments.add(trailingComment)
+            if (!trailingComment.isNullOrEmpty() && !isBoilerplateComment(trailingComment)) {
+                inlineComments.add(trailingComment)
+            }
 
             // Handle subprogram header Oxxxx
             val om = leadingOP.matcher(line)
             if (om.matches()) {
                 val oNum = om.group(1)?.toIntOrNull() ?: 0
                 if (!sawMainEnd) {
-                    // Add implicit END guard before standalone subprograms if omitted
+                    // keep going
                 }
                 insideSubprogram = true
-                emit(Command("LABEL", mapOf("name" to "O$oNum")), lineIdx)
+                currentScope = "O$oNum"
+                emit(Command("LABEL", mapOf("name" to currentScope)), lineIdx)
                 line = om.group(2)?.trim().orEmpty()
                 if (line.isEmpty()) continue
             }
@@ -131,14 +269,27 @@ class GCodeParser {
             val nm = leadingNP.matcher(line)
             if (nm.matches()) {
                 val nNum = nm.group(1)?.toIntOrNull()
-                if (nNum != null) {
-                    emit(Command("LABEL", mapOf("name" to "L$nNum")), lineIdx)
-                }
                 line = nm.group(2)?.trim().orEmpty()
-                if (line.isEmpty()) {
-                    // Label-only line such as N0160 (LABEL LOOP)
-                    inlineComments.forEach { emit(Command("#", mapOf("text" to it), it), lineIdx) }
-                    continue
+                if (nNum != null) {
+                    val scopeCustom = customLabelsByScope[currentScope].orEmpty()
+                    val scopeRefNs = referencedNsByScope[currentScope].orEmpty()
+                    val customLabel = scopeCustom[nNum]
+                    val shouldEmitLabel = if (restoreFriendlyNames) {
+                        customLabel != null || nNum in scopeRefNs
+                    } else {
+                        true
+                    }
+                    if (shouldEmitLabel) {
+                        emit(Command("LABEL", mapOf("name" to resolveTargetLabelName(nNum, currentScope))), lineIdx)
+                    }
+                    if (line.isEmpty()) {
+                        // Label-only line such as N0160 (LABEL LOOP)
+                        if (restoreFriendlyNames && customLabel != null) {
+                            continue
+                        }
+                        inlineComments.forEach { emit(Command("#", mapOf("text" to it), it), lineIdx) }
+                        continue
+                    }
                 }
             }
 
@@ -151,13 +302,28 @@ class GCodeParser {
             // Variable assignment: #100 = [expr] or #200 = [#200 + 1]
             val vm = varP.matcher(line)
             if (vm.matches()) {
-                val vName = vm.group(1)?.trim() ?: "#100"
-                val rhs = vm.group(2)?.trim() ?: "0"
-                val addM = addP.matcher(rhs)
-                if (addM.matches() && addM.group(1)?.trim() == vName) {
-                    emit(Command("VAR_ADD", mapOf("name" to vName, "delta" to (addM.group(2)?.trim() ?: "1"))), lineIdx)
+                val rawVName = vm.group(1)?.trim() ?: "#100"
+                val rawRhs = vm.group(2)?.trim() ?: "0"
+                val friendlyName = if (restoreFriendlyNames) (recoveredVarMap[rawVName] ?: rawVName) else rawVName
+                val friendlyRhs = restoreVarNames(rawRhs)
+
+                val addM = addP.matcher(rawRhs)
+                if (addM.matches() && addM.group(1)?.trim() == rawVName) {
+                    val deltaExpr = restoreVarNames(addM.group(2)?.trim() ?: "1")
+                    emit(Command("VAR_ADD", mapOf("name" to friendlyName, "delta" to deltaExpr)), lineIdx)
+                } else if (restoreFriendlyNames &&
+                    rawVName in recoveredVarMap &&
+                    friendlyName !in extractedVarNames &&
+                    !insideSubprogram
+                ) {
+                    // Initial assignment for a mapped named variable -> restore into Variables table!
+                    extractedVarNames.add(friendlyName)
+                    val cleanRhs = friendlyRhs.let {
+                        if (it.startsWith("[") && it.endsWith("]")) "{${it.substring(1, it.length - 1)}}" else it
+                    }
+                    extractedVars.add(UserVar(friendlyName, cleanRhs))
                 } else {
-                    emit(Command("VAR", mapOf("name" to vName, "value" to rhs)), lineIdx)
+                    emit(Command("VAR", mapOf("name" to friendlyName, "value" to friendlyRhs)), lineIdx)
                 }
                 continue
             }
@@ -168,7 +334,18 @@ class GCodeParser {
                 val condStr = im.group(1)?.trim().orEmpty()
                 val targetNum = im.group(2)?.toIntOrNull() ?: 0
                 val (lhs, op, rhs) = splitCondition(condStr)
-                emit(Command("IF", mapOf("lhs" to lhs, "op" to op, "rhs" to rhs, "target" to "L$targetNum")), lineIdx)
+                emit(
+                    Command(
+                        "IF",
+                        mapOf(
+                            "lhs" to restoreVarNames(lhs),
+                            "op" to op,
+                            "rhs" to restoreVarNames(rhs),
+                            "target" to resolveTargetLabelName(targetNum, currentScope)
+                        )
+                    ),
+                    lineIdx
+                )
                 continue
             }
 
@@ -176,7 +353,7 @@ class GCodeParser {
             val gm = gotoP.matcher(line)
             if (gm.matches()) {
                 val targetNum = gm.group(1)?.toIntOrNull() ?: 0
-                emit(Command("GOTO", mapOf("target" to "L$targetNum")), lineIdx)
+                emit(Command("GOTO", mapOf("target" to resolveTargetLabelName(targetNum, currentScope))), lineIdx)
                 continue
             }
 
@@ -194,13 +371,20 @@ class GCodeParser {
                 when (letter) {
                     'G' -> gcodes.add(v)
                     'M' -> if (numVal != null) mcodes.add(numVal.toInt())
-                    'T' -> if (numVal != null) tool = numVal.toInt() else words['t'] = v
-                    'N' -> if (numVal != null) emit(Command("LABEL", mapOf("name" to "L${numVal.toInt()}")), lineIdx)
-                    else -> words[letter.lowercaseChar()] = numVal ?: v
+                    'T' -> if (numVal != null) tool = numVal.toInt() else words['t'] = restoreVarNames(v)
+                    'N' -> if (numVal != null) {
+                        val nInt = numVal.toInt()
+                        val scopeRefNs = referencedNsByScope[currentScope].orEmpty()
+                        val scopeCustom = customLabelsByScope[currentScope].orEmpty()
+                        if (!restoreFriendlyNames || nInt in scopeRefNs || nInt in scopeCustom) {
+                            emit(Command("LABEL", mapOf("name" to resolveTargetLabelName(nInt, currentScope))), lineIdx)
+                        }
+                    }
+                    else -> words[letter.lowercaseChar()] = numVal ?: restoreVarNames(v)
                 }
             }
 
-            // Handle M-codes (tool change, spindle, coolant, subprogram, program end)
+            // Handle M-codes
             for (mcode in mcodes) {
                 val mnem = mMap[mcode]
                 when (mnem) {
@@ -279,7 +463,6 @@ class GCodeParser {
                         emit(Command(mnem, params), lineIdx)
                     }
                     "DWELL" -> {
-                        // Mach3 default G4 P is in seconds
                         val pSec = words['p'] ?: 0.0
                         emit(Command("DWELL", mapOf("sec" to pSec)), lineIdx)
                     }
@@ -345,7 +528,7 @@ class GCodeParser {
                 }
             }
 
-            // Modal motion continuation (e.g., line with only "X20.0" or "Y[#200*#102]" after G1)
+            // Modal motion continuation
             if (!emittedMotion && gcodes.isEmpty() && mcodes.isEmpty() && modalMotion != null) {
                 val hasAxis = words.keys.any { it in setOf('x', 'y', 'z', 'a', 'b', 'c', 'i', 'j', 'k', 'r', 'f') }
                 if (hasAxis) {
@@ -363,13 +546,9 @@ class GCodeParser {
             }
         }
 
-        return ParseResult(commands, warnings, cmdToSourceLine, nLabels)
+        return ParseResult(commands, warnings, cmdToSourceLine, nLabels, extractedVars, recoveredVarMap)
     }
 
-    /**
-     * Splits a Mach3 condition like `#200 LT #103` or `[#200 * #102] LE #101`
-     * into (lhs, op, rhs) without breaking on spaces inside brackets.
-     */
     private fun splitCondition(cond: String): Triple<String, String, String> {
         var depth = 0
         val upper = cond.uppercase(Locale.ROOT)
@@ -398,10 +577,6 @@ class GCodeParser {
         return Triple(cond.trim(), "NE", "0")
     }
 
-    /**
-     * Tokenizes a G-code line into (LETTER, VALUE) pairs while keeping bracketed
-     * Mach3 expressions intact (e.g. `Y[#200 * #102]` -> Pair('Y', "[#200 * #102]")).
-     */
     private fun tokenizeGCodeWords(line: String): List<Pair<Char, String>> {
         val out = mutableListOf<Pair<Char, String>>()
         var i = 0

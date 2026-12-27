@@ -1,10 +1,13 @@
 package com.example.ui
 
 import android.app.Application
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.CommandsDef
 import com.example.core.FormulaEval
+import com.example.core.FunctionIo
 import com.example.core.GCodeGenerator
 import com.example.core.GCodeParser
 import com.example.model.*
@@ -72,6 +75,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val labelToNMap = MutableStateFlow<Map<String, Int>>(emptyMap())
     val highlightedGLineIndices = MutableStateFlow<Set<Int>>(emptySet())
     val lastTranslateTimestamp = MutableStateFlow(0L)
+    val currentProjectName = MutableStateFlow("demo_project.gcp")
+
+    // Function editing mode (when a function's body is loaded into the main pseudocode editor)
+    val editingFunctionName = MutableStateFlow<String?>(null)
+    private var savedMainCommandsBackup: List<Command>? = null
+    private var savedMainSelectedIndex: Int = 0
+
+    // Range selection state for converting a block of pseudocode lines into a function
+    val isRangeSelectMode = MutableStateFlow(false)
+    val selectedRange = MutableStateFlow<IntRange?>(null)
+    private var rangeAnchorIndex: Int? = null
 
     // Selection & Playback
     val selectedCommandIndex = MutableStateFlow(0)
@@ -229,6 +243,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         highlightedGLineIndices.value = lastCmdToGLines[index]?.toSet() ?: emptySet()
     }
 
+    fun toggleRangeSelectMode() {
+        if (isRangeSelectMode.value) {
+            clearRangeSelection()
+        } else {
+            if (commands.value.isEmpty()) return
+            isRangeSelectMode.value = true
+            rangeAnchorIndex = null
+            selectedRange.value = null
+        }
+    }
+
+    fun startRangeSelectionAt(index: Int) {
+        val list = commands.value
+        if (index !in list.indices) return
+        isRangeSelectMode.value = true
+        rangeAnchorIndex = index
+        selectedRange.value = index..index
+        selectedCommandIndex.value = index
+    }
+
+    fun handleRangeTap(index: Int) {
+        val list = commands.value
+        if (index !in list.indices) return
+        val anchor = rangeAnchorIndex
+        if (anchor == null || anchor !in list.indices) {
+            rangeAnchorIndex = index
+            selectedRange.value = index..index
+        } else {
+            val start = minOf(anchor, index)
+            val end = maxOf(anchor, index)
+            selectedRange.value = start..end
+        }
+        selectedCommandIndex.value = index
+    }
+
+    fun clearRangeSelection() {
+        isRangeSelectMode.value = false
+        selectedRange.value = null
+        rangeAnchorIndex = null
+    }
+
     fun addCommand(cmd: Command) {
         val list = commands.value.toMutableList()
         val cur = selectedCommandIndex.value
@@ -236,6 +291,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         list.add(insertAt, cmd)
         commands.value = list
         selectedCommandIndex.value = insertAt
+        clearRangeSelection()
         markPseudocodeDirty()
     }
 
@@ -254,6 +310,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             list.removeAt(index)
             commands.value = list
             selectedCommandIndex.value = (index - 1).coerceAtLeast(0)
+            clearRangeSelection()
             markPseudocodeDirty()
         }
     }
@@ -266,6 +323,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             list.add(target, item)
             commands.value = list
             selectedCommandIndex.value = target
+            clearRangeSelection()
             markPseudocodeDirty()
         }
     }
@@ -276,6 +334,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             list.add(index + 1, list[index].copy())
             commands.value = list
             selectedCommandIndex.value = index + 1
+            clearRangeSelection()
             markPseudocodeDirty()
         }
     }
@@ -459,15 +518,128 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun insertFunctionCall(fn: FunctionDef) {
-        val p = mutableMapOf<String, Any>(
-            "name" to fn.name,
-            "mode" to "inline"
+    fun insertFunctionCall(
+        fn: FunctionDef,
+        argValuesByParam: Map<String, String> = emptyMap(),
+        mode: String = "inline",
+        paramOrder: List<String> = fn.params.map { it.name }
+    ) {
+        val callCmd = FunctionIo.buildCallCommand(
+            fn = fn,
+            argValuesByParam = argValuesByParam,
+            mode = mode,
+            paramOrder = paramOrder
         )
-        fn.params.forEach { prm ->
-            p["p_${prm.name}"] = prm.defaultVal
+        addCommand(callCmd)
+    }
+
+    fun saveFunction(fn: FunctionDef, oldName: String? = null) {
+        val cleanName = fn.name.trim()
+        if (cleanName.isEmpty()) return
+        val normalized = fn.copy(name = cleanName)
+        val current = functions.value.toMutableList()
+        val matchKey = oldName?.takeIf { it.isNotBlank() } ?: cleanName
+        val idx = current.indexOfFirst { it.name == matchKey }
+        if (idx >= 0) {
+            current[idx] = normalized
+            // If renamed, remove any duplicate with the new name
+            if (matchKey != cleanName) {
+                current.removeAll { it.name == cleanName && it !== current[idx] }
+            }
+        } else {
+            val existingNewIdx = current.indexOfFirst { it.name == cleanName }
+            if (existingNewIdx >= 0) current[existingNewIdx] = normalized else current.add(normalized)
         }
-        addCommand(Command("CALL_FUNC", p))
+        functions.value = current
+        // Update editingFunctionName if we renamed the currently loaded function
+        if (editingFunctionName.value != null && editingFunctionName.value == matchKey) {
+            editingFunctionName.value = cleanName
+        }
+        markPseudocodeDirty()
+    }
+
+    fun deleteFunction(name: String) {
+        functions.value = functions.value.filterNot { it.name == name }
+        if (editingFunctionName.value == name) {
+            closeFunctionEditor(restoreMain = true)
+        }
+        markPseudocodeDirty()
+    }
+
+    fun replaceRangeWithFunctionCall(fromIdx: Int, toIdx: Int, callCmd: Command) {
+        val list = commands.value.toMutableList()
+        if (list.isEmpty()) {
+            addCommand(callCmd)
+            return
+        }
+        val start = fromIdx.coerceIn(0, list.lastIndex)
+        val end = toIdx.coerceIn(start, list.lastIndex)
+        for (i in end downTo start) {
+            list.removeAt(i)
+        }
+        list.add(start, callCmd)
+        commands.value = list
+        selectedCommandIndex.value = start
+        clearRangeSelection()
+        markPseudocodeDirty()
+    }
+
+    /**
+     * Loads a function's body commands into the main pseudocode editor so the user can edit
+     * them with the full command editor and save back to the library.
+     */
+    fun loadFunctionIntoEditor(fn: FunctionDef) {
+        pausePlayback()
+        clearRangeSelection()
+        if (editingFunctionName.value == null) {
+            savedMainCommandsBackup = commands.value.toList()
+            savedMainSelectedIndex = selectedCommandIndex.value
+        }
+        editingFunctionName.value = fn.name
+        commands.value = fn.body.map { it.copy(params = LinkedHashMap(it.params)) }
+        selectedCommandIndex.value = if (fn.body.isNotEmpty()) 0 else 0
+    }
+
+    /**
+     * Inserts a copy of the function's body commands directly into the current pseudocode program
+     * right after the selected command.
+     */
+    fun insertFunctionBodyIntoEditor(fn: FunctionDef) {
+        if (fn.body.isEmpty()) return
+        val list = commands.value.toMutableList()
+        val cur = selectedCommandIndex.value
+        val insertAt = if (cur in list.indices) cur + 1 else list.size
+        val copies = fn.body.map { it.copy(params = LinkedHashMap(it.params)) }
+        list.addAll(insertAt, copies)
+        commands.value = list
+        selectedCommandIndex.value = insertAt
+        clearRangeSelection()
+        markPseudocodeDirty()
+    }
+
+    fun saveEditingFunctionBody(): FunctionDef? {
+        val fnName = editingFunctionName.value ?: return null
+        val existing = functions.value.find { it.name == fnName } ?: return null
+        val updated = existing.copy(body = commands.value.map { it.copy(params = LinkedHashMap(it.params)) })
+        saveFunction(updated, oldName = fnName)
+        return updated
+    }
+
+    fun closeFunctionEditor(restoreMain: Boolean = true) {
+        editingFunctionName.value = null
+        clearRangeSelection()
+        if (restoreMain) {
+            savedMainCommandsBackup?.let { backup ->
+                commands.value = backup
+                selectedCommandIndex.value = savedMainSelectedIndex.coerceIn(0, maxOf(0, backup.size - 1))
+            }
+        }
+        savedMainCommandsBackup = null
+    }
+
+    fun getCurrentFunctionForEditing(): FunctionDef? {
+        val fnName = editingFunctionName.value ?: return null
+        return functions.value.find { it.name == fnName }
     }
 
     fun newProject() {
@@ -487,9 +659,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         selectedCommandIndex.value = 0
         currentStepIndex.value = 0
         isGCodeOutdated.value = false
+        editingFunctionName.value = null
+        savedMainCommandsBackup = null
+        clearRangeSelection()
+        currentProjectName.value = "new_project.gcp"
     }
 
     fun loadDemoProject() {
+        editingFunctionName.value = null
+        savedMainCommandsBackup = null
+        clearRangeSelection()
+        currentProjectName.value = "demo_project.gcp"
         tools.value = listOf(
             Tool(1, "End mill 3мм", 3.0, 200.0, 8000, "#38BDF8"),
             Tool(2, "Drill 5мм", 5.0, 80.0, 4000, "#F59E0B")
@@ -528,53 +708,328 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         translatePseudocodeToGCode()
     }
 
-    // Project Save / Load using JSON in app internal storage
+    private fun commandToJson(c: Command): JSONObject = FunctionIo.commandToJson(c)
+
+    private fun jsonToCommand(o: JSONObject): Command = FunctionIo.jsonToCommand(o)
+
+    fun exportProjectJson(): String {
+        val root = JSONObject()
+        root.put("version", 2)
+
+        val toolsArr = JSONArray()
+        tools.value.forEach { t ->
+            toolsArr.put(JSONObject().apply {
+                put("number", t.number)
+                put("name", t.name)
+                put("diameter", t.diameter)
+                put("feed", t.feed)
+                put("rpm", t.rpm)
+                put("color", t.color)
+                put("lengthOffset", t.lengthOffset)
+                put("radiusOffset", t.radiusOffset)
+            })
+        }
+        root.put("tools", toolsArr)
+
+        val varsArr = JSONArray()
+        variables.value.forEach { v ->
+            varsArr.put(JSONObject().apply {
+                put("name", v.name)
+                put("value", v.value)
+            })
+        }
+        root.put("variables", varsArr)
+
+        val st = stock.value
+        root.put("stock", JSONObject().apply {
+            put("mode", st.mode)
+            put("x", st.x); put("y", st.y); put("z", st.z)
+            put("px", st.px); put("py", st.py); put("pz", st.pz)
+            put("visible", st.visible); put("color", st.color)
+        })
+
+        val cmdsArr = JSONArray()
+        commands.value.forEach { cmdsArr.put(commandToJson(it)) }
+        root.put("commands", cmdsArr)
+
+        val preArr = JSONArray()
+        preamble.value.forEach { preArr.put(commandToJson(it)) }
+        root.put("preamble", preArr)
+
+        val postArr = JSONArray()
+        postamble.value.forEach { postArr.put(commandToJson(it)) }
+        root.put("postamble", postArr)
+
+        val fnArr = JSONArray()
+        functions.value.forEach { fn -> fnArr.put(FunctionIo.functionToJson(fn)) }
+        root.put("functions", fnArr)
+
+        val cfg = settings.value
+        root.put("settings", JSONObject().apply {
+            put("autoVoxelXy", cfg.autoVoxelXy)
+            put("voxelXy", cfg.voxelXy)
+            put("voxelZ", cfg.voxelZ)
+            put("showToolpath", cfg.showToolpath)
+            put("showMaterial", cfg.showMaterial)
+            put("shadingMode", cfg.shadingMode.name)
+            put("transparency", cfg.transparency.toDouble())
+            put("rapidDash", cfg.rapidDash)
+            put("ignoreRapidInMaterial", cfg.ignoreRapidInMaterial)
+            put("unrollLoops", cfg.unrollLoops)
+            put("stepLimit", cfg.stepLimit)
+        })
+
+        val gArr = JSONArray()
+        gcodeLines.value.forEach { gArr.put(it) }
+        root.put("gcodeLines", gArr)
+
+        return root.toString(2)
+    }
+
+    fun importProjectJson(text: String): Result<Int> {
+        return runCatching {
+            val root = JSONObject(text)
+
+            val newTools = mutableListOf<Tool>()
+            root.optJSONArray("tools")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    newTools.add(
+                        Tool(
+                            number = o.getInt("number"),
+                            name = o.getString("name"),
+                            diameter = o.getDouble("diameter"),
+                            feed = o.getDouble("feed"),
+                            rpm = o.getInt("rpm"),
+                            color = o.optString("color", "#38BDF8"),
+                            lengthOffset = o.optDouble("lengthOffset", 0.0),
+                            radiusOffset = o.optDouble("radiusOffset", 0.0)
+                        )
+                    )
+                }
+            }
+
+            val newVars = mutableListOf<UserVar>()
+            root.optJSONArray("variables")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    newVars.add(UserVar(o.getString("name"), o.getString("value")))
+                }
+            }
+
+            val newStock = root.optJSONObject("stock")?.let { stObj ->
+                Stock(
+                    mode = stObj.optString("mode", "box"),
+                    x = stObj.getDouble("x"), y = stObj.getDouble("y"), z = stObj.getDouble("z"),
+                    px = stObj.getDouble("px"), py = stObj.getDouble("py"), pz = stObj.getDouble("pz"),
+                    visible = stObj.optBoolean("visible", true), color = stObj.optString("color", "#7080B0")
+                )
+            } ?: Stock()
+
+            val newCmds = mutableListOf<Command>()
+            root.optJSONArray("commands")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    newCmds.add(jsonToCommand(arr.getJSONObject(i)))
+                }
+            }
+
+            val newPreamble = mutableListOf<Command>()
+            root.optJSONArray("preamble")?.let { arr ->
+                for (i in 0 until arr.length()) newPreamble.add(jsonToCommand(arr.getJSONObject(i)))
+            }
+
+            val newPostamble = mutableListOf<Command>()
+            root.optJSONArray("postamble")?.let { arr ->
+                for (i in 0 until arr.length()) newPostamble.add(jsonToCommand(arr.getJSONObject(i)))
+            }
+
+            val newFunctions = mutableListOf<FunctionDef>()
+            root.optJSONArray("functions")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    newFunctions.add(FunctionIo.jsonToFunction(arr.getJSONObject(i)))
+                }
+            }
+
+            root.optJSONObject("settings")?.let { sObj ->
+                val shading = runCatching {
+                    ShadingMode.valueOf(sObj.optString("shadingMode", ShadingMode.SOLID.name))
+                }.getOrDefault(ShadingMode.SOLID)
+                settings.value = settings.value.copy(
+                    autoVoxelXy = sObj.optBoolean("autoVoxelXy", false),
+                    voxelXy = sObj.optDouble("voxelXy", settings.value.voxelXy),
+                    voxelZ = sObj.optDouble("voxelZ", settings.value.voxelZ),
+                    showToolpath = sObj.optBoolean("showToolpath", true),
+                    showMaterial = sObj.optBoolean("showMaterial", true),
+                    shadingMode = shading,
+                    transparency = sObj.optDouble("transparency", 0.45).toFloat().coerceIn(0.15f, 1.0f),
+                    rapidDash = sObj.optBoolean("rapidDash", true),
+                    ignoreRapidInMaterial = sObj.optBoolean("ignoreRapidInMaterial", false),
+                    unrollLoops = sObj.optBoolean("unrollLoops", false),
+                    stepLimit = sObj.optInt("stepLimit", 0)
+                )
+            }
+
+            val savedGCode = mutableListOf<String>()
+            root.optJSONArray("gcodeLines")?.let { gArr ->
+                for (i in 0 until gArr.length()) savedGCode.add(gArr.getString(i))
+            }
+
+            pausePlayback()
+            if (newTools.isNotEmpty()) tools.value = newTools
+            variables.value = newVars
+            refreshEvaluatedVarsPreview()
+            stock.value = newStock
+            commands.value = newCmds
+            if (newPreamble.isNotEmpty()) preamble.value = newPreamble
+            if (newPostamble.isNotEmpty()) postamble.value = newPostamble
+            if (newFunctions.isNotEmpty()) functions.value = newFunctions
+            selectedCommandIndex.value = maxOf(0, newCmds.size - 1)
+            currentStepIndex.value = 0
+            clearRangeSelection()
+
+            lastGlineToCmd = emptyMap()
+            lastCmdToGLines = emptyMap()
+            highlightedGLineIndices.value = emptySet()
+
+            if (savedGCode.isNotEmpty()) {
+                gcodeLines.value = savedGCode
+                isGCodeOutdated.value = false
+                simulateFromCurrentGCode()
+            } else {
+                gcodeLines.value = emptyList()
+                simulationSegments.value = emptyList()
+                heightMap.value = null
+                fullHeightMap = null
+                markPseudocodeDirty()
+            }
+
+            newCmds.size
+        }
+    }
+
+    private fun getUriDisplayName(uri: Uri, fallback: String): String {
+        return try {
+            val cr = getApplication<Application>().contentResolver
+            cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx)?.takeIf { it.isNotBlank() } else null
+                } else null
+            } ?: uri.lastPathSegment?.substringAfterLast('/') ?: fallback
+        } catch (_: Exception) {
+            fallback
+        }
+    }
+
+    // SAF File Picker Save / Open for Project (.gcp / .json)
+    fun saveProjectToUri(uri: Uri): Result<String> {
+        return runCatching {
+            val json = exportProjectJson()
+            val cr = getApplication<Application>().contentResolver
+            val stream = cr.openOutputStream(uri, "wt")
+                ?: throw IllegalStateException("Не удалось открыть файл для записи")
+            stream.bufferedWriter(Charsets.UTF_8).use { it.write(json) }
+            val displayName = getUriDisplayName(uri, "project.gcp")
+            currentProjectName.value = displayName
+            displayName
+        }
+    }
+
+    fun loadProjectFromUri(uri: Uri): Result<Pair<String, Int>> {
+        return runCatching {
+            val cr = getApplication<Application>().contentResolver
+            val stream = cr.openInputStream(uri)
+                ?: throw IllegalStateException("Не удалось открыть выбранный файл")
+            val text = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val cmdCount = importProjectJson(text).getOrThrow()
+            val displayName = getUriDisplayName(uri, "project.gcp")
+            currentProjectName.value = displayName
+            Pair(displayName, cmdCount)
+        }
+    }
+
+    // SAF File Picker Export / Import for G-Code (.tap / .nc / .gcode / .txt)
+    fun exportGCodeToUri(uri: Uri): Result<Pair<String, Int>> {
+        return runCatching {
+            val lines = gcodeLines.value
+            if (lines.isEmpty()) {
+                throw IllegalStateException("Нет G-кода для экспорта — сначала нажмите «Транслировать код»")
+            }
+            val text = lines.joinToString("\n")
+            val cr = getApplication<Application>().contentResolver
+            val stream = cr.openOutputStream(uri, "wt")
+                ?: throw IllegalStateException("Не удалось открыть файл для записи")
+            stream.bufferedWriter(Charsets.UTF_8).use { it.write(text) }
+            val displayName = getUriDisplayName(uri, "program.tap")
+            Pair(displayName, lines.size)
+        }
+    }
+
+    fun importGCodeFromUri(uri: Uri): Result<Triple<String, Int, Int>> {
+        return runCatching {
+            val cr = getApplication<Application>().contentResolver
+            val stream = cr.openInputStream(uri)
+                ?: throw IllegalStateException("Не удалось открыть выбранный файл G-кода")
+            val text = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            if (text.isBlank()) {
+                throw IllegalStateException("Файл G-кода пуст")
+            }
+            val (cmdCount, warnCount) = parseAndLoadGCode(text)
+            val displayName = getUriDisplayName(uri, "program.tap")
+            Triple(displayName, cmdCount, warnCount)
+        }
+    }
+
+    // SAF File Picker Export / Import for Single Function (.json / .gcf) and Library
+    fun exportFunctionToUri(uri: Uri, fn: FunctionDef): Result<String> {
+        return runCatching {
+            val json = FunctionIo.exportSingleFunctionJson(fn)
+            val cr = getApplication<Application>().contentResolver
+            val stream = cr.openOutputStream(uri, "wt")
+                ?: throw IllegalStateException("Не удалось открыть файл для записи")
+            stream.bufferedWriter(Charsets.UTF_8).use { it.write(json) }
+            getUriDisplayName(uri, "${fn.name}.json")
+        }
+    }
+
+    fun exportFunctionLibraryToUri(uri: Uri): Result<Pair<String, Int>> {
+        return runCatching {
+            val list = functions.value
+            if (list.isEmpty()) {
+                throw IllegalStateException("Библиотека функций пуста")
+            }
+            val json = FunctionIo.exportLibraryJson(list)
+            val cr = getApplication<Application>().contentResolver
+            val stream = cr.openOutputStream(uri, "wt")
+                ?: throw IllegalStateException("Не удалось открыть файл для записи")
+            stream.bufferedWriter(Charsets.UTF_8).use { it.write(json) }
+            Pair(getUriDisplayName(uri, "functions_library.json"), list.size)
+        }
+    }
+
+    fun importFunctionsFromUri(uri: Uri): Result<Pair<String, List<FunctionDef>>> {
+        return runCatching {
+            val cr = getApplication<Application>().contentResolver
+            val stream = cr.openInputStream(uri)
+                ?: throw IllegalStateException("Не удалось открыть выбранный файл функции")
+            val text = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val imported = FunctionIo.importFunctionsJson(text).getOrThrow()
+            val merged = functions.value.toMutableList()
+            for (fn in imported) {
+                val idx = merged.indexOfFirst { it.name == fn.name }
+                if (idx >= 0) merged[idx] = fn else merged.add(fn)
+            }
+            functions.value = merged
+            markPseudocodeDirty()
+            Pair(getUriDisplayName(uri, "function.json"), imported)
+        }
+    }
+
+    // Legacy internal storage helpers (kept for compatibility)
     fun saveProjectToFile(filename: String = "last_project.gcp"): Boolean {
         return try {
-            val root = JSONObject()
-            val toolsArr = JSONArray()
-            tools.value.forEach { t ->
-                val o = JSONObject()
-                o.put("number", t.number)
-                o.put("name", t.name)
-                o.put("diameter", t.diameter)
-                o.put("feed", t.feed)
-                o.put("rpm", t.rpm)
-                o.put("color", t.color)
-                toolsArr.put(o)
-            }
-            root.put("tools", toolsArr)
-
-            val varsArr = JSONArray()
-            variables.value.forEach { v ->
-                val o = JSONObject()
-                o.put("name", v.name)
-                o.put("value", v.value)
-                varsArr.put(o)
-            }
-            root.put("variables", varsArr)
-
-            val st = stock.value
-            val stObj = JSONObject()
-            stObj.put("x", st.x); stObj.put("y", st.y); stObj.put("z", st.z)
-            stObj.put("px", st.px); stObj.put("py", st.py); stObj.put("pz", st.pz)
-            stObj.put("visible", st.visible); stObj.put("color", st.color)
-            root.put("stock", stObj)
-
-            val cmdsArr = JSONArray()
-            commands.value.forEach { c ->
-                val o = JSONObject()
-                o.put("mnemonic", c.mnemonic)
-                o.put("raw", c.raw)
-                val paramsObj = JSONObject()
-                c.params.forEach { (k, v) -> paramsObj.put(k, v) }
-                o.put("params", paramsObj)
-                cmdsArr.put(o)
-            }
-            root.put("commands", cmdsArr)
-
             val file = File(getApplication<Application>().filesDir, filename)
-            file.writeText(root.toString(2))
+            file.writeText(exportProjectJson(), Charsets.UTF_8)
             true
         } catch (_: Exception) {
             false
@@ -585,90 +1040,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return try {
             val file = File(getApplication<Application>().filesDir, filename)
             if (!file.exists()) return false
-            val text = file.readText()
-            val root = JSONObject(text)
-
-            val newTools = mutableListOf<Tool>()
-            val toolsArr = root.optJSONArray("tools")
-            if (toolsArr != null) {
-                for (i in 0 until toolsArr.length()) {
-                    val o = toolsArr.getJSONObject(i)
-                    newTools.add(
-                        Tool(
-                            number = o.getInt("number"),
-                            name = o.getString("name"),
-                            diameter = o.getDouble("diameter"),
-                            feed = o.getDouble("feed"),
-                            rpm = o.getInt("rpm"),
-                            color = o.optString("color", "#38BDF8")
-                        )
-                    )
-                }
-            }
-
-            val newVars = mutableListOf<UserVar>()
-            val varsArr = root.optJSONArray("variables")
-            if (varsArr != null) {
-                for (i in 0 until varsArr.length()) {
-                    val o = varsArr.getJSONObject(i)
-                    newVars.add(UserVar(o.getString("name"), o.getString("value")))
-                }
-            }
-
-            val stObj = root.optJSONObject("stock")
-            val newStock = if (stObj != null) {
-                Stock(
-                    x = stObj.getDouble("x"), y = stObj.getDouble("y"), z = stObj.getDouble("z"),
-                    px = stObj.getDouble("px"), py = stObj.getDouble("py"), pz = stObj.getDouble("pz"),
-                    visible = stObj.optBoolean("visible", true), color = stObj.optString("color", "#7080B0")
-                )
-            } else Stock()
-
-            val newCmds = mutableListOf<Command>()
-            val cmdsArr = root.optJSONArray("commands")
-            if (cmdsArr != null) {
-                for (i in 0 until cmdsArr.length()) {
-                    val o = cmdsArr.getJSONObject(i)
-                    val m = o.getString("mnemonic")
-                    val raw = o.optString("raw", "")
-                    val pObj = o.optJSONObject("params")
-                    val pMap = mutableMapOf<String, Any>()
-                    if (pObj != null) {
-                        for (key in pObj.keys()) {
-                            pMap[key] = pObj.get(key)
-                        }
-                    }
-                    newCmds.add(Command(m, pMap, raw))
-                }
-            }
-
-            if (newTools.isNotEmpty()) tools.value = newTools
-            variables.value = newVars
-            refreshEvaluatedVarsPreview()
-            stock.value = newStock
-            commands.value = newCmds
-            selectedCommandIndex.value = maxOf(0, newCmds.size - 1)
-            markPseudocodeDirty()
-            true
+            importProjectJson(file.readText(Charsets.UTF_8)).isSuccess
         } catch (_: Exception) {
             false
         }
     }
 
+    /**
+     * Reverse-translates raw G-code text into clean pseudocode commands (+ recovers named variables
+     * from `(Var map: ...)` when present), keeps the exact G-code text, and simulates 3D strictly
+     * from that G-code.
+     */
     fun parseAndLoadGCode(text: String): Pair<Int, Int> {
         pausePlayback()
         val lines = text.lines()
-        val parseRes = GCodeParser().parseDetailed(text)
+        val parseRes = GCodeParser().parseForPseudocode(text)
         // Store the exact imported G-code text so 3D simulates strictly from it!
         gcodeLines.value = lines
         lastGlineToCmd = emptyMap()
         lastCmdToGLines = emptyMap()
         highlightedGLineIndices.value = emptySet()
         translationWarnings.value = parseRes.warnings
+
+        if (parseRes.recoveredVarMap.isNotEmpty()) {
+            val reverseMap = LinkedHashMap<String, Int>()
+            parseRes.recoveredVarMap.forEach { (hash, name) ->
+                hash.removePrefix("#").toIntOrNull()?.let { reverseMap[name] = it }
+            }
+            varAddressMap.value = reverseMap
+        }
+        if (parseRes.extractedVars.isNotEmpty()) {
+            variables.value = parseRes.extractedVars
+            refreshEvaluatedVarsPreview()
+        }
         if (parseRes.commands.isNotEmpty()) {
             commands.value = parseRes.commands
             selectedCommandIndex.value = parseRes.commands.size - 1
+            clearRangeSelection()
         }
+        labelToNMap.value = parseRes.nLabels.entries.associate { (n, name) -> name to n }
         isGCodeOutdated.value = false
         simulateFromCurrentGCode(extraWarnings = parseRes.warnings)
         return Pair(parseRes.commands.size, parseRes.warnings.size)

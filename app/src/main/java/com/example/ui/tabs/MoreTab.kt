@@ -2,6 +2,7 @@ package com.example.ui.tabs
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -15,6 +16,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -39,12 +41,20 @@ fun MoreTab(
     onDeleteVar: (UserVar) -> Unit,
     onEditStock: () -> Unit,
     onInsertFunction: (FunctionDef) -> Unit,
+    onCreateFunction: () -> Unit = {},
+    onEditFunction: (FunctionDef) -> Unit = {},
+    onDeleteFunction: (FunctionDef) -> Unit = {},
+    onLoadFunctionToEditor: (FunctionDef) -> Unit = {},
+    onImportFunctions: () -> Unit = {},
+    onExportFunction: (FunctionDef) -> Unit = {},
+    onExportLibrary: () -> Unit = {},
     onEditPreamble: () -> Unit,
     onEditPostamble: () -> Unit,
     onUpdateSettings: (SimSettings) -> Unit,
+    initialSubSection: Int = 0,
     modifier: Modifier = Modifier
 ) {
-    var subSection by remember { mutableIntStateOf(0) }
+    var subSection by remember(initialSubSection) { mutableIntStateOf(initialSubSection) }
     val subSections = listOf("Переменные", "Заготовка", "Функции", "Начало/Конец", "Настройки")
 
     Column(
@@ -221,48 +231,151 @@ fun MoreTab(
                     }
                 }
                 2 -> {
-                    // Functions Library
+                    // Functions Library with Create / Import / Export / Edit / Load-to-editor
                     Column(modifier = Modifier.fillMaxSize()) {
-                        Text("Библиотека готовых шаблонов", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        Text("Библиотека функций", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Button(
+                                onClick = onCreateFunction,
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("create_function_button")
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Создать", fontSize = 12.sp, color = Color.White)
+                            }
+
+                            OutlinedButton(
+                                onClick = onImportFunctions,
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("import_functions_button")
+                            ) {
+                                Icon(Icons.Default.FileUpload, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Загрузить", fontSize = 12.sp, color = Color(0xFF38BDF8))
+                            }
+
+                            OutlinedButton(
+                                onClick = onExportLibrary,
+                                enabled = functions.isNotEmpty(),
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("export_library_button")
+                            ) {
+                                Icon(Icons.Default.FileDownload, contentDescription = null, tint = Color(0xFF6EE7B7), modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Выгрузить все", fontSize = 12.sp, color = Color(0xFF6EE7B7))
+                            }
+                        }
+
                         Spacer(modifier = Modifier.height(8.dp))
 
-                        LazyColumn(modifier = Modifier.fillMaxSize()) {
-                            items(functions) { fn ->
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = Color(0xFF1E293B),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 4.dp)
-                                ) {
-                                    Column(modifier = Modifier.padding(12.dp)) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(fn.name, color = Color(0xFF38BDF8), fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                                            Button(
-                                                onClick = { onInsertFunction(fn) },
-                                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
-                                                shape = RoundedCornerShape(6.dp),
-                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                                modifier = Modifier.height(30.dp)
+                        if (functions.isEmpty()) {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text("Библиотека пуста. Создайте функцию или загрузите файл.", color = Color(0xFF64748B), fontSize = 13.sp)
+                            }
+                        } else {
+                            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                                items(functions, key = { it.name }) { fn ->
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = Color(0xFF1E293B),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 4.dp)
+                                    ) {
+                                        Column(modifier = Modifier.padding(12.dp)) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
                                             ) {
-                                                Text("Вставить в код", fontSize = 11.sp, color = Color.White)
+                                                Text(
+                                                    text = "${fn.name}(${fn.params.joinToString(", ") { it.name }})",
+                                                    color = Color(0xFF38BDF8),
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 13.sp,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Text(
+                                                    text = "${fn.body.size} ком.",
+                                                    color = Color(0xFF64748B),
+                                                    fontSize = 11.sp
+                                                )
+                                            }
+                                            if (fn.title.isNotBlank()) {
+                                                Spacer(modifier = Modifier.height(3.dp))
+                                                Text(fn.title, color = Color.White, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                                            }
+                                            if (fn.description.isNotBlank()) {
+                                                Spacer(modifier = Modifier.height(2.dp))
+                                                Text(fn.description, color = Color(0xFF94A3B8), fontSize = 11.sp)
+                                            }
+                                            if (fn.params.isNotEmpty()) {
+                                                Spacer(modifier = Modifier.height(4.dp))
+                                                Text(
+                                                    text = fn.params.mapIndexed { idx, p -> "#${idx + 1} ${p.name}=${p.defaultVal}" }.joinToString(", "),
+                                                    color = Color(0xFF64748B),
+                                                    fontSize = 10.sp,
+                                                    fontFamily = FontFamily.Monospace
+                                                )
+                                            }
+
+                                            Spacer(modifier = Modifier.height(8.dp))
+
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Button(
+                                                    onClick = { onInsertFunction(fn) },
+                                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                    modifier = Modifier.heightIn(min = 48.dp)
+                                                ) {
+                                                    Text("Вызвать", fontSize = 11.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                                                }
+                                                OutlinedButton(
+                                                    onClick = { onLoadFunctionToEditor(fn) },
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                    modifier = Modifier.heightIn(min = 48.dp)
+                                                ) {
+                                                    Text("В ред.", fontSize = 11.sp, color = Color(0xFF38BDF8))
+                                                }
+                                                IconButton(onClick = { onEditFunction(fn) }) {
+                                                    Icon(Icons.Default.Edit, contentDescription = "Параметры функции", tint = Color(0xFFCBD5E1))
+                                                }
+                                                IconButton(onClick = { onExportFunction(fn) }) {
+                                                    Icon(Icons.Default.FileDownload, contentDescription = "Выгрузить функцию", tint = Color(0xFF6EE7B7))
+                                                }
+                                                IconButton(onClick = { onDeleteFunction(fn) }) {
+                                                    Icon(Icons.Default.Delete, contentDescription = "Удалить функцию", tint = Color(0xFFEF4444))
+                                                }
                                             }
                                         }
-                                        Spacer(modifier = Modifier.height(4.dp))
-                                        Text(fn.title, color = Color.White, fontWeight = FontWeight.Medium, fontSize = 13.sp)
-                                        Spacer(modifier = Modifier.height(2.dp))
-                                        Text(fn.description, color = Color(0xFF94A3B8), fontSize = 11.sp)
-                                        Spacer(modifier = Modifier.height(6.dp))
-                                        Text(
-                                            text = "Параметры: " + fn.params.joinToString(", ") { "${it.name}=${it.defaultVal}" },
-                                            color = Color(0xFF64748B),
-                                            fontSize = 11.sp,
-                                            fontFamily = FontFamily.Monospace
-                                        )
                                     }
                                 }
                             }
