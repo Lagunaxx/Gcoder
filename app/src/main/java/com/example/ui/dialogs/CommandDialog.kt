@@ -33,6 +33,7 @@ fun CommandDialog(
     functions: List<FunctionDef> = emptyList(),
     knownVariables: Map<String, Double> = emptyMap(),
     projectVariables: List<UserVar> = emptyList(),
+    projectCommands: List<Command> = emptyList(),
     onDismiss: () -> Unit,
     onConfirm: (Command) -> Unit
 ) {
@@ -54,6 +55,13 @@ fun CommandDialog(
         }
     }
     var commentText by remember { mutableStateOf(initialCommand?.raw ?: (initialCommand?.params?.get("text")?.toString() ?: "")) }
+
+    val variableSuggestions = remember(projectVariables, knownVariables, projectCommands) {
+        AutocompleteHelper.collectProjectVariables(projectVariables, knownVariables, projectCommands)
+    }
+    val labelSuggestions = remember(projectCommands) {
+        AutocompleteHelper.collectLabels(projectCommands)
+    }
 
     val cmdDef = CommandsDef.DEFINITIONS[selectedMnemonic]
 
@@ -279,7 +287,8 @@ fun CommandDialog(
                                 mode = callMode,
                                 onModeChange = { callMode = it },
                                 projectVariables = projectVariables,
-                                evaluatedVars = knownVariables
+                                evaluatedVars = knownVariables,
+                                projectCommands = projectCommands
                             )
                         } else {
                             Spacer(modifier = Modifier.height(8.dp))
@@ -324,35 +333,54 @@ fun CommandDialog(
                                     }
                                 }
                             } else {
-                                OutlinedTextField(
+                                val acMode = when {
+                                    (selectedMnemonic == "IF" || selectedMnemonic == "GOTO") && p.name == "target" ->
+                                        AutocompleteMode.LABEL
+                                    (selectedMnemonic == "VAR" || selectedMnemonic == "VAR_ADD") && p.name == "name" ->
+                                        AutocompleteMode.VAR_NAME
+                                    selectedMnemonic == "LABEL" && p.name == "name" ->
+                                        AutocompleteMode.VAR_NAME
+                                    else ->
+                                        AutocompleteMode.EXPRESSION
+                                }
+                                val acSuggestions = when {
+                                    acMode == AutocompleteMode.LABEL -> labelSuggestions
+                                    selectedMnemonic == "LABEL" && p.name == "name" -> emptyList()
+                                    else -> variableSuggestions
+                                }
+                                val placeholderText = when {
+                                    isOptional -> "пусто — не указывать в G-коде"
+                                    acMode == AutocompleteMode.LABEL && labelSuggestions.isNotEmpty() ->
+                                        "выберите или введите метку"
+                                    else -> null
+                                }
+                                AutocompleteOutlinedTextField(
                                     value = curVal,
                                     onValueChange = { paramValues[p.name] = it },
+                                    suggestions = acSuggestions,
+                                    mode = acMode,
                                     label = {
                                         Text(
                                             if (isOptional) "${p.name.uppercase()} — ${p.description} (необяз.)"
                                             else "${p.name} — ${p.description}"
                                         )
                                     },
-                                    placeholder = if (isOptional) {
-                                        { Text("пусто — не указывать в G-коде", fontSize = 12.sp, color = Color(0xFF64748B)) }
-                                    } else null,
-                                    trailingIcon = if (isOptional && curVal.isNotEmpty()) {
-                                        {
-                                            IconButton(onClick = { paramValues[p.name] = "" }) {
-                                                Icon(Icons.Default.Clear, contentDescription = "Убрать ось", tint = Color(0xFF94A3B8))
-                                            }
-                                        }
-                                    } else null,
-                                    singleLine = true,
+                                    placeholder = placeholderText?.let { txt ->
+                                        { Text(txt, fontSize = 12.sp, color = Color(0xFF64748B)) }
+                                    },
+                                    showClearButton = isOptional,
+                                    clearContentDescription = "Убрать ось",
+                                    onClear = { paramValues[p.name] = "" },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(vertical = 4.dp),
                                     colors = OutlinedTextFieldDefaults.colors(
                                         focusedTextColor = Color.White,
                                         unfocusedTextColor = Color.White,
-                                        focusedBorderColor = Color(0xFF38BDF8),
+                                        focusedBorderColor = if (acMode == AutocompleteMode.LABEL) Color(0xFFF59E0B) else Color(0xFF38BDF8),
                                         unfocusedBorderColor = if (isOptional && curVal.isBlank()) Color(0xFF334155) else Color(0xFF475569)
-                                    )
+                                    ),
+                                    popupTestTag = "cmd_param_popup_${p.name}"
                                 )
                             }
                         }

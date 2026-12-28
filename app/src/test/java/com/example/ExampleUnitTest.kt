@@ -611,4 +611,48 @@ class ExampleUnitTest {
         val horizYs = trace.segments.filter { !it.rapid && kotlin.math.abs(it.x1 - it.x0) > 5.0 }.map { kotlin.math.round(it.y1).toInt() }.toSet()
         assertEquals(setOf(0, 5, 20, 25), horizYs)
     }
+
+    @Test
+    fun testAutocompleteVariablesAndLabels() {
+        val vars = listOf(
+            UserVar("W", "60"),
+            UserVar("WIDTH", "100"),
+            UserVar("STEP", "5")
+        )
+        val cmds = listOf(
+            Command("VAR", mapOf("name" to "#200", "value" to "0")),
+            Command("LABEL", mapOf("name" to "LOOP")),
+            Command("LABEL", mapOf("name" to "END_PASS")),
+            Command("LABEL", mapOf("name" to "LOOP"))
+        )
+        val evalVars = mapOf("W" to 60.0, "WIDTH" to 100.0, "STEP" to 5.0, "#FN_QUAD_X" to 1.0)
+
+        val varItems = com.example.ui.dialogs.AutocompleteHelper.collectProjectVariables(vars, evalVars, cmds)
+        assertEquals(listOf("W", "WIDTH", "STEP", "#200"), varItems.map { it.value })
+        assertEquals("= 60", varItems.first { it.value == "W" }.hint)
+
+        // Matching inside expression
+        val expr = "{W/2 + ST}"
+        val span = com.example.ui.dialogs.AutocompleteHelper.extractActiveToken(expr, 9, com.example.ui.dialogs.AutocompleteMode.EXPRESSION)
+        assertEquals("ST", span.text)
+        val matches = com.example.ui.dialogs.AutocompleteHelper.filterSuggestions(varItems, span.text, com.example.ui.dialogs.AutocompleteMode.EXPRESSION)
+        assertEquals(listOf("STEP"), matches.map { it.value })
+        val applied = com.example.ui.dialogs.AutocompleteHelper.applySuggestion(expr, span, "STEP", com.example.ui.dialogs.AutocompleteMode.EXPRESSION)
+        assertEquals("{W/2 + STEP}", applied.text)
+
+        // Prefix + exact match handling
+        assertEquals(listOf("W", "WIDTH"), com.example.ui.dialogs.AutocompleteHelper.filterSuggestions(varItems, "W", com.example.ui.dialogs.AutocompleteMode.EXPRESSION).map { it.value })
+        assertTrue(com.example.ui.dialogs.AutocompleteHelper.filterSuggestions(varItems, "STEP", com.example.ui.dialogs.AutocompleteMode.EXPRESSION).isEmpty())
+        assertTrue(com.example.ui.dialogs.AutocompleteHelper.filterSuggestions(varItems, "NO_MATCH", com.example.ui.dialogs.AutocompleteMode.EXPRESSION).isEmpty())
+        assertTrue(com.example.ui.dialogs.AutocompleteHelper.filterSuggestions(varItems, "20", com.example.ui.dialogs.AutocompleteMode.EXPRESSION).isEmpty())
+        assertEquals(listOf("#200"), com.example.ui.dialogs.AutocompleteHelper.filterSuggestions(varItems, "#", com.example.ui.dialogs.AutocompleteMode.EXPRESSION).map { it.value })
+
+        // Labels collection (deduplicated) and filtering
+        val labels = com.example.ui.dialogs.AutocompleteHelper.collectLabels(cmds)
+        assertEquals(listOf("LOOP", "END_PASS"), labels.map { it.value })
+        assertEquals(listOf("LOOP", "END_PASS"), com.example.ui.dialogs.AutocompleteHelper.filterSuggestions(labels, "", com.example.ui.dialogs.AutocompleteMode.LABEL).map { it.value })
+        assertEquals(listOf("LOOP"), com.example.ui.dialogs.AutocompleteHelper.filterSuggestions(labels, "lo", com.example.ui.dialogs.AutocompleteMode.LABEL).map { it.value })
+        assertTrue(com.example.ui.dialogs.AutocompleteHelper.filterSuggestions(labels, "MISSING", com.example.ui.dialogs.AutocompleteMode.LABEL).isEmpty())
+        assertTrue(com.example.ui.dialogs.AutocompleteHelper.filterSuggestions(labels, "LOOP", com.example.ui.dialogs.AutocompleteMode.LABEL).isEmpty())
+    }
 }

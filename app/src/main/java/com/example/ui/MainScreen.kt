@@ -619,6 +619,7 @@ fun MainScreen(viewModel: MainViewModel) {
             functions = functions,
             knownVariables = evaluatedVars,
             projectVariables = variables,
+            projectCommands = commands,
             onDismiss = { showCommandDialog = false },
             onConfirm = { cmd ->
                 viewModel.addCommand(cmd)
@@ -634,6 +635,7 @@ fun MainScreen(viewModel: MainViewModel) {
             functions = functions,
             knownVariables = evaluatedVars,
             projectVariables = variables,
+            projectCommands = commands,
             onDismiss = { commandToEdit = null },
             onConfirm = { newCmd ->
                 viewModel.editCommand(idx, newCmd)
@@ -835,6 +837,7 @@ fun MainScreen(viewModel: MainViewModel) {
             functionDef = fn,
             projectVariables = variables,
             evaluatedVars = evaluatedVars,
+            projectCommands = commands,
             onDismiss = { functionToCall = null },
             onInsertBody = {
                 viewModel.insertFunctionBodyIntoEditor(fn)

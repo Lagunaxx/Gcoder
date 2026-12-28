@@ -43,9 +43,13 @@ fun OrderedCallArgsEditor(
     onModeChange: (String) -> Unit,
     projectVariables: List<UserVar>,
     evaluatedVars: Map<String, Double>,
+    projectCommands: List<Command> = emptyList(),
     modifier: Modifier = Modifier
 ) {
     val paramNames = remember(fn) { fn.params.map { it.name } }
+    val variableSuggestions = remember(projectVariables, evaluatedVars, projectCommands) {
+        AutocompleteHelper.collectProjectVariables(projectVariables, evaluatedVars, projectCommands)
+    }
 
     Column(modifier = modifier) {
         // Live call preview banner
@@ -204,19 +208,21 @@ fun OrderedCallArgsEditor(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            OutlinedTextField(
+                            AutocompleteOutlinedTextField(
                                 value = curVal,
                                 onValueChange = { argValues[prm.name] = it },
+                                suggestions = variableSuggestions,
+                                mode = AutocompleteMode.EXPRESSION,
                                 label = { Text("Переменная или значение") },
                                 placeholder = { Text("напр. W, {W/2}, #200 или ${prm.defaultVal}") },
-                                singleLine = true,
                                 modifier = Modifier.weight(1f),
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedTextColor = Color.White,
                                     unfocusedTextColor = Color.White,
                                     focusedBorderColor = Color(0xFF38BDF8),
                                     unfocusedBorderColor = Color(0xFF475569)
-                                )
+                                ),
+                                popupTestTag = "call_arg_popup_${prm.name}"
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Box {
@@ -280,6 +286,7 @@ fun FunctionCallDialog(
     functionDef: FunctionDef,
     projectVariables: List<UserVar>,
     evaluatedVars: Map<String, Double>,
+    projectCommands: List<Command> = emptyList(),
     initialMode: String = "inline",
     onDismiss: () -> Unit,
     onInsertBody: (() -> Unit)? = null,
@@ -345,7 +352,8 @@ fun FunctionCallDialog(
                         mode = mode,
                         onModeChange = { mode = it },
                         projectVariables = projectVariables,
-                        evaluatedVars = evaluatedVars
+                        evaluatedVars = evaluatedVars,
+                        projectCommands = projectCommands
                     )
                 }
 
