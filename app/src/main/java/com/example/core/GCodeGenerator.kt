@@ -318,7 +318,9 @@ class GCodeGenerator(
                     }
                     var localAddr = 1
                     fun nextLocalAddr(): String {
-                        while (localAddr in usedAddrs) localAddr++
+                        while (localAddr in usedAddrs || localAddr in 34..499) {
+                            localAddr = if (localAddr in 34..499) 500 else localAddr + 1
+                        }
                         val s = "#$localAddr"
                         usedAddrs.add(localAddr)
                         localAddr++
@@ -329,17 +331,36 @@ class GCodeGenerator(
                     val calleeVars = savedVars.toMutableMap()
                     data class BoundArg(val paramName: String, val rawArg: String, val addr: String, val expr: String, val value: Double)
                     val boundArgs = mutableListOf<BoundArg>()
+                    val allocatedInThisFrame = mutableSetOf<String>()
 
                     for ((paramName, rawArg) in orderedArgs) {
                         val addr = nextLocalAddr()
                         val expr = fmtExpr(rawArg)
                         val v = n(rawArg)
                         boundArgs.add(BoundArg(paramName, rawArg, addr, expr, v))
+                        allocatedInThisFrame.add(paramName)
                         newAliases[paramName] = addr
                         newAliases["#$paramName"] = addr
                         calleeVars[addr] = v
                         calleeVars[paramName] = v
                         calleeVars["#$paramName"] = v
+                    }
+
+                    // Allocate isolated local #addresses for VAR/VAR_ADD variables created inside fn.body
+                    // so parametric G-code never leaves raw names or hardcodes initial values into IF/GOTO loops.
+                    for (bc in fn.body) {
+                        if (bc.mnemonic == "VAR" || bc.mnemonic == "VAR_ADD") {
+                            val localName = bc.params["name"]?.toString()?.trim().orEmpty()
+                            if (localName.isNotEmpty() && !localName.startsWith("#") && localName !in allocatedInThisFrame) {
+                                val addr = nextLocalAddr()
+                                allocatedInThisFrame.add(localName)
+                                newAliases[localName] = addr
+                                newAliases["#$localName"] = addr
+                                calleeVars.remove(localName)
+                                calleeVars.remove("#$localName")
+                                calleeVars.remove(addr)
+                            }
+                        }
                     }
 
                     if (mode == "m98") {

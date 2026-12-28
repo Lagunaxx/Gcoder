@@ -655,4 +655,89 @@ class ExampleUnitTest {
         assertTrue(com.example.ui.dialogs.AutocompleteHelper.filterSuggestions(labels, "MISSING", com.example.ui.dialogs.AutocompleteMode.LABEL).isEmpty())
         assertTrue(com.example.ui.dialogs.AutocompleteHelper.filterSuggestions(labels, "LOOP", com.example.ui.dialogs.AutocompleteMode.LABEL).isEmpty())
     }
+
+    @Test(timeout = 10000)
+    fun testQuadCutCcwAndCwImportGenerateAndSimulate() {
+        val json = """
+            {
+              "version": 1,
+              "functions": [
+                {
+                  "name": "QUADCUT_CCW",
+                  "title": "CCW",
+                  "description": "",
+                  "params": [
+                    { "name": "X1", "default": "0", "description": "" },
+                    { "name": "Y1", "default": "0", "description": "" },
+                    { "name": "X2", "default": "52", "description": "" },
+                    { "name": "Y2", "default": "60", "description": "" },
+                    { "name": "Z", "default": "-3", "description": "" },
+                    { "name": "D", "default": "6", "description": "" },
+                    { "name": "F", "default": "1000", "description": "" }
+                  ],
+                  "body": [
+                    { "mnemonic": "VAR", "raw": "", "params": { "name": "STEP", "value": "{D - D/6}" } },
+                    { "mnemonic": "IF", "raw": "", "params": { "lhs": "STEP", "op": "LE", "rhs": "0", "target": "ENDLOOP" } },
+                    { "mnemonic": "VAR", "raw": "", "params": { "name": "DX", "value": "{X2 - X1}" } },
+                    { "mnemonic": "VAR", "raw": "", "params": { "name": "DY", "value": "{Y2 - Y1}" } },
+                    { "mnemonic": "VAR", "raw": "", "params": { "name": "XSTEPS", "value": "{abs(DX) / 2 / STEP}" } },
+                    { "mnemonic": "VAR", "raw": "", "params": { "name": "YSTEPS", "value": "{abs(DY) / 2 / STEP}" } },
+                    { "mnemonic": "VAR", "raw": "", "params": { "name": "SX", "value": "{STEP}" } },
+                    { "mnemonic": "IF", "raw": "", "params": { "lhs": "DX", "op": "GE", "rhs": "0", "target": "XOK" } },
+                    { "mnemonic": "VAR", "raw": "", "params": { "name": "SX", "value": "{-STEP}" } },
+                    { "mnemonic": "LABEL", "raw": "", "params": { "name": "XOK" } },
+                    { "mnemonic": "VAR", "raw": "", "params": { "name": "SY", "value": "{STEP}" } },
+                    { "mnemonic": "IF", "raw": "", "params": { "lhs": "DY", "op": "GE", "rhs": "0", "target": "YOK" } },
+                    { "mnemonic": "VAR", "raw": "", "params": { "name": "SY", "value": "{-STEP}" } },
+                    { "mnemonic": "LABEL", "raw": "", "params": { "name": "YOK" } },
+                    { "mnemonic": "VAR", "raw": "", "params": { "name": "DIR", "value": "{SX * SY}" } },
+                    { "mnemonic": "LABEL", "raw": "", "params": { "name": "QUADLOOP" } },
+                    { "mnemonic": "IF", "raw": "", "params": { "lhs": "XSTEPS", "op": "LE", "rhs": "0", "target": "ENDLOOP" } },
+                    { "mnemonic": "IF", "raw": "", "params": { "lhs": "YSTEPS", "op": "LE", "rhs": "0", "target": "ENDLOOP" } },
+                    { "mnemonic": "FEED", "raw": "", "params": { "x": "X1", "y": "Y1", "z": "Z", "f": "F" } },
+                    { "mnemonic": "IF", "raw": "", "params": { "lhs": "DIR", "op": "LT", "rhs": "0", "target": "ALT_DIR" } },
+                    { "mnemonic": "FEED", "raw": "", "params": { "x": "X2", "y": "Y1", "z": "Z", "f": "F" } },
+                    { "mnemonic": "FEED", "raw": "", "params": { "x": "X2", "y": "Y2", "z": "Z", "f": "F" } },
+                    { "mnemonic": "FEED", "raw": "", "params": { "x": "X1", "y": "Y2", "z": "Z", "f": "F" } },
+                    { "mnemonic": "GOTO", "raw": "", "params": { "target": "CLOSE_RECT" } },
+                    { "mnemonic": "LABEL", "raw": "", "params": { "name": "ALT_DIR" } },
+                    { "mnemonic": "FEED", "raw": "", "params": { "x": "X1", "y": "Y2", "z": "Z", "f": "F" } },
+                    { "mnemonic": "FEED", "raw": "", "params": { "x": "X2", "y": "Y2", "z": "Z", "f": "F" } },
+                    { "mnemonic": "FEED", "raw": "", "params": { "x": "X2", "y": "Y1", "z": "Z", "f": "F" } },
+                    { "mnemonic": "LABEL", "raw": "", "params": { "name": "CLOSE_RECT" } },
+                    { "mnemonic": "FEED", "raw": "", "params": { "x": "X1", "y": "Y1", "z": "Z", "f": "F" } },
+                    { "mnemonic": "VAR", "raw": "", "params": { "name": "X1", "value": "{X1 + SX}" } },
+                    { "mnemonic": "VAR", "raw": "", "params": { "name": "X2", "value": "{X2 - SX}" } },
+                    { "mnemonic": "VAR", "raw": "", "params": { "name": "Y1", "value": "{Y1 + SY}" } },
+                    { "mnemonic": "VAR", "raw": "", "params": { "name": "Y2", "value": "{Y2 - SY}" } },
+                    { "mnemonic": "VAR", "raw": "", "params": { "name": "XSTEPS", "value": "{XSTEPS - 1}" } },
+                    { "mnemonic": "VAR", "raw": "", "params": { "name": "YSTEPS", "value": "{YSTEPS - 1}" } },
+                    { "mnemonic": "GOTO", "raw": "", "params": { "target": "QUADLOOP" } },
+                    { "mnemonic": "LABEL", "raw": "", "params": { "name": "ENDLOOP" } }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val fns = com.example.core.FunctionIo.importFunctionsJson(json).getOrThrow()
+        val fn = fns.first()
+        val tools = listOf(Tool(1, "End mill 6mm", 6.0, 1000.0, 18000))
+        val call = com.example.core.FunctionIo.buildCallCommand(
+            fn = fn,
+            argValuesByParam = mapOf("X1" to "52", "Y1" to "60", "X2" to "0", "Y2" to "0", "Z" to "-3", "D" to "6", "F" to "1000"),
+            mode = "inline",
+            paramOrder = fn.params.map { it.name }
+        )
+        val gen = GCodeGenerator(toolsList = tools, variables = emptyMap(), functionsList = fns)
+        val gcode = gen.generate(listOf(Command("TOOL", mapOf("tool" to 1)), call, Command("END")))
+        val text = gcode.joinToString("\n")
+        assertFalse("Unmapped local variable name left in G-code:\n$text", text.contains("STEP =") || text.contains("XSTEPS =") || text.contains("DX =") || text.contains("SX ="))
+
+        val t0 = System.currentTimeMillis()
+        val trace = Simulator(toolsList = tools, stock = Stock(x = 75.0, y = 75.0, z = 15.0)).traceFromGCode(gcode)
+        val elapsedMs = System.currentTimeMillis() - t0
+        assertTrue("Expected fast simulation (<2s), took ${elapsedMs}ms", elapsedMs < 2000L)
+        assertTrue("Expected 6 rectangle passes (>=24 cut segments), got ${trace.segments.size}:\n$text", trace.segments.count { !it.rapid } >= 24)
+        assertTrue("Expected zero ERRORs:\n$text", !text.contains("ERROR:"))
+    }
 }

@@ -12,11 +12,13 @@ import com.example.core.GCodeGenerator
 import com.example.core.GCodeParser
 import com.example.model.*
 import com.example.sim.Simulator
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -97,6 +99,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var lastCmdToGLines: Map<Int, List<Int>> = emptyMap()
     private var fullHeightMap: com.example.sim.HeightMap? = null
     private var playbackJob: Job? = null
+    private var simulationJob: Job? = null
 
     init {
         loadDemoProject()
@@ -158,10 +161,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * Never reads pseudocode commands directly!
      */
     fun simulateFromCurrentGCode(extraWarnings: List<String>? = null) {
-        viewModelScope.launch {
+        simulationJob?.cancel()
+        simulationJob = viewModelScope.launch {
             val lines = gcodeLines.value
             val curTools = tools.value
+            val curStock = stock.value
             val curSettings = settings.value
+            val curGlineToCmd = lastGlineToCmd
             if (lines.isEmpty()) {
                 simulationSegments.value = emptyList()
                 fullHeightMap = null
@@ -171,18 +177,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             try {
-                val sim = Simulator(
-                    toolsList = curTools,
-                    variables = emptyMap(),
-                    stock = stock.value,
-                    settings = curSettings
-                )
-                val result = sim.traceFromGCode(
-                    gcodeLines = lines,
-                    glineToCmd = lastGlineToCmd,
-                    checkCollisions = true,
-                    stepLimit = if (curSettings.stepLimit > 0) curSettings.stepLimit else null
-                )
+                val result = withContext(Dispatchers.Default) {
+                    val sim = Simulator(
+                        toolsList = curTools,
+                        variables = emptyMap(),
+                        stock = curStock,
+                        settings = curSettings
+                    )
+                    sim.traceFromGCode(
+                        gcodeLines = lines,
+                        glineToCmd = curGlineToCmd,
+                        checkCollisions = true,
+                        stepLimit = if (curSettings.stepLimit > 0) curSettings.stepLimit else null
+                    )
+                }
                 simulationSegments.value = result.segments
                 simulationBounds.value = result.bounds
                 simulationStats.value = result.stats

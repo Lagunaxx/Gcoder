@@ -1,0 +1,943 @@
+{
+  "version": 2,
+  "tools": [
+    {
+      "number": 1,
+      "name": "End mill 6мм",
+      "diameter": 6,
+      "feed": 1000,
+      "rpm": 18000,
+      "color": "#38BDF8",
+      "lengthOffset": 0,
+      "radiusOffset": 0
+    }
+  ],
+  "variables": [
+    {
+      "name": "W",
+      "value": "60"
+    },
+    {
+      "name": "L",
+      "value": "100"
+    },
+    {
+      "name": "STEP",
+      "value": "5"
+    },
+    {
+      "name": "PASS",
+      "value": "{W\/\/STEP + 1}"
+    },
+    {
+      "name": "DEPTH",
+      "value": "-1"
+    }
+  ],
+  "stock": {
+    "mode": "box",
+    "x": 75,
+    "y": 75,
+    "z": 15,
+    "px": 0,
+    "py": 0,
+    "pz": 0,
+    "visible": true,
+    "color": "#7080B0"
+  },
+  "commands": [
+    {
+      "mnemonic": "SPIN",
+      "raw": "",
+      "params": {
+        "on": 1,
+        "rpm": 18000
+      }
+    },
+    {
+      "mnemonic": "VAR",
+      "raw": "",
+      "params": {
+        "name": "X1",
+        "value": "52"
+      }
+    },
+    {
+      "mnemonic": "VAR",
+      "raw": "",
+      "params": {
+        "name": "Y1",
+        "value": "60"
+      }
+    },
+    {
+      "mnemonic": "VAR",
+      "raw": "",
+      "params": {
+        "name": "X2",
+        "value": "0"
+      }
+    },
+    {
+      "mnemonic": "VAR",
+      "raw": "",
+      "params": {
+        "name": "Y2",
+        "value": "0"
+      }
+    },
+    {
+      "mnemonic": "VAR",
+      "raw": "",
+      "params": {
+        "name": "Z",
+        "value": "-3"
+      }
+    },
+    {
+      "mnemonic": "VAR",
+      "raw": "",
+      "params": {
+        "name": "D",
+        "value": "6"
+      }
+    },
+    {
+      "mnemonic": "VAR",
+      "raw": "",
+      "params": {
+        "name": "F",
+        "value": "1000"
+      }
+    },
+    {
+      "mnemonic": "VAR",
+      "raw": "",
+      "params": {
+        "name": "DX",
+        "value": "{X2-X1}"
+      }
+    },
+    {
+      "mnemonic": "VAR",
+      "raw": "",
+      "params": {
+        "name": "DY",
+        "value": "{Y2-Y1}"
+      }
+    },
+    {
+      "mnemonic": "VAR",
+      "raw": "",
+      "params": {
+        "name": "XSTEPS",
+        "value": "{DX\/2\/(D-D\/6)}"
+      }
+    },
+    {
+      "mnemonic": "VAR",
+      "raw": "",
+      "params": {
+        "name": "YSTEPS",
+        "value": "{DY\/2\/(D-D\/6)}"
+      }
+    },
+    {
+      "mnemonic": "LABEL",
+      "raw": "",
+      "params": {
+        "name": "QUADLOOP"
+      }
+    },
+    {
+      "mnemonic": "IF",
+      "raw": "",
+      "params": {
+        "lhs": "XSTEPS",
+        "op": "LE",
+        "rhs": "0",
+        "target": "ENDLOOP"
+      }
+    },
+    {
+      "mnemonic": "IF",
+      "raw": "",
+      "params": {
+        "lhs": "YSTEPS",
+        "op": "LE",
+        "rhs": "0",
+        "target": "ENDLOOP"
+      }
+    },
+    {
+      "mnemonic": "FEED",
+      "raw": "",
+      "params": {
+        "x": "X1",
+        "y": "Y1",
+        "z": "Z",
+        "f": "F"
+      }
+    },
+    {
+      "mnemonic": "FEED",
+      "raw": "",
+      "params": {
+        "x": "X2",
+        "y": "Y1",
+        "z": "Z",
+        "f": "F"
+      }
+    },
+    {
+      "mnemonic": "FEED",
+      "raw": "",
+      "params": {
+        "x": "X2",
+        "y": "Y2",
+        "z": "Z",
+        "f": "F"
+      }
+    },
+    {
+      "mnemonic": "FEED",
+      "raw": "",
+      "params": {
+        "x": "X1",
+        "y": "Y2",
+        "z": "Z",
+        "f": "F"
+      }
+    },
+    {
+      "mnemonic": "FEED",
+      "raw": "",
+      "params": {
+        "x": "X1",
+        "y": "Y1",
+        "z": "Z",
+        "f": "F"
+      }
+    },
+    {
+      "mnemonic": "VAR",
+      "raw": "",
+      "params": {
+        "name": "X1",
+        "value": "{X1+(D-D\/6)}"
+      }
+    },
+    {
+      "mnemonic": "VAR",
+      "raw": "",
+      "params": {
+        "name": "X2",
+        "value": "{X2-(D-D\/6)}"
+      }
+    },
+    {
+      "mnemonic": "VAR",
+      "raw": "",
+      "params": {
+        "name": "Y1",
+        "value": "{Y1+(D-D\/6)}"
+      }
+    },
+    {
+      "mnemonic": "VAR",
+      "raw": "",
+      "params": {
+        "name": "Y2",
+        "value": "{Y2-(D-D\/6)}"
+      }
+    },
+    {
+      "mnemonic": "VAR",
+      "raw": "",
+      "params": {
+        "name": "XSTEPS",
+        "value": "{XSTEPS-1}"
+      }
+    },
+    {
+      "mnemonic": "VAR",
+      "raw": "",
+      "params": {
+        "name": "YSTEPS",
+        "value": "{YSTEPS-1}"
+      }
+    },
+    {
+      "mnemonic": "GOTO",
+      "raw": "",
+      "params": {
+        "target": "QUADLOOP"
+      }
+    },
+    {
+      "mnemonic": "LABEL",
+      "raw": "",
+      "params": {
+        "name": "ENDLOOP"
+      }
+    }
+  ],
+  "preamble": [
+    {
+      "mnemonic": "UNITS_MM",
+      "raw": "",
+      "params": {}
+    },
+    {
+      "mnemonic": "ABS",
+      "raw": "",
+      "params": {}
+    },
+    {
+      "mnemonic": "PLANE_XY",
+      "raw": "",
+      "params": {}
+    }
+  ],
+  "postamble": [
+    {
+      "mnemonic": "SPIN",
+      "raw": "",
+      "params": {
+        "on": 0
+      }
+    },
+    {
+      "mnemonic": "COOL",
+      "raw": "",
+      "params": {
+        "on": 0
+      }
+    },
+    {
+      "mnemonic": "RAPID",
+      "raw": "",
+      "params": {
+        "z": 20
+      }
+    },
+    {
+      "mnemonic": "END",
+      "raw": "",
+      "params": {}
+    }
+  ],
+  "functions": [
+    {
+      "name": "TOOL_CHANGE",
+      "title": "Безопасная смена инструмента",
+      "description": "Останов шпинделя, охлаждения, отвод на Z10, спуск инструмента.",
+      "params": [
+        {
+          "name": "t",
+          "default": "1",
+          "description": "Номер инструмента"
+        },
+        {
+          "name": "rpm",
+          "default": "8000",
+          "description": "Обороты шпинделя"
+        }
+      ],
+      "body": [
+        {
+          "mnemonic": "SPIN",
+          "raw": "",
+          "params": {
+            "on": 0,
+            "rpm": 0,
+            "ccw": 0
+          }
+        },
+        {
+          "mnemonic": "COOL",
+          "raw": "",
+          "params": {
+            "on": 0,
+            "mist": 0
+          }
+        },
+        {
+          "mnemonic": "RAPID",
+          "raw": "",
+          "params": {
+            "x": 0,
+            "y": 0,
+            "z": 10
+          }
+        },
+        {
+          "mnemonic": "TOOL",
+          "raw": "",
+          "params": {
+            "tool": "{t}"
+          }
+        },
+        {
+          "mnemonic": "SPIN",
+          "raw": "",
+          "params": {
+            "on": 1,
+            "rpm": "{rpm}",
+            "ccw": 0
+          }
+        }
+      ]
+    },
+    {
+      "name": "DRILL_GRID",
+      "title": "Матрица отверстий сеткой",
+      "description": "Сверлит nx × ny отверстий с шагом step, начиная от (x0, y0).",
+      "params": [
+        {
+          "name": "x0",
+          "default": "0",
+          "description": "Начальный X"
+        },
+        {
+          "name": "y0",
+          "default": "0",
+          "description": "Начальный Y"
+        },
+        {
+          "name": "nx",
+          "default": "3",
+          "description": "Число отверстий по X"
+        },
+        {
+          "name": "ny",
+          "default": "3",
+          "description": "Число отверстий по Y"
+        },
+        {
+          "name": "step",
+          "default": "10",
+          "description": "Шаг между отверстиями"
+        },
+        {
+          "name": "depth",
+          "default": "-5",
+          "description": "Глубина сверления Z"
+        },
+        {
+          "name": "f",
+          "default": "80",
+          "description": "Подача сверления"
+        }
+      ],
+      "body": [
+        {
+          "mnemonic": "VAR",
+          "raw": "",
+          "params": {
+            "name": "#310",
+            "value": "0"
+          }
+        },
+        {
+          "mnemonic": "LABEL",
+          "raw": "",
+          "params": {
+            "name": "ROW"
+          }
+        },
+        {
+          "mnemonic": "VAR",
+          "raw": "",
+          "params": {
+            "name": "#311",
+            "value": "0"
+          }
+        },
+        {
+          "mnemonic": "LABEL",
+          "raw": "",
+          "params": {
+            "name": "COL"
+          }
+        },
+        {
+          "mnemonic": "RAPID",
+          "raw": "",
+          "params": {
+            "x": "{x0 + #311*step}",
+            "y": "{y0 + #310*step}",
+            "z": 5
+          }
+        },
+        {
+          "mnemonic": "DRILL",
+          "raw": "",
+          "params": {
+            "x": "{x0 + #311*step}",
+            "y": "{y0 + #310*step}",
+            "z": "{depth}",
+            "f": "{f}"
+          }
+        },
+        {
+          "mnemonic": "VAR_ADD",
+          "raw": "",
+          "params": {
+            "name": "#311",
+            "delta": "1"
+          }
+        },
+        {
+          "mnemonic": "IF",
+          "raw": "",
+          "params": {
+            "lhs": "#311",
+            "op": "LT",
+            "rhs": "{nx}",
+            "target": "COL"
+          }
+        },
+        {
+          "mnemonic": "VAR_ADD",
+          "raw": "",
+          "params": {
+            "name": "#310",
+            "delta": "1"
+          }
+        },
+        {
+          "mnemonic": "IF",
+          "raw": "",
+          "params": {
+            "lhs": "#310",
+            "op": "LT",
+            "rhs": "{ny}",
+            "target": "ROW"
+          }
+        }
+      ]
+    },
+    {
+      "name": "POCKET_RECT",
+      "title": "Прямоугольный карман зигзагом",
+      "description": "Фрезерует прямоугольник x0..x1, y0..y1 с шагом строк step на глубине z.",
+      "params": [
+        {
+          "name": "x0",
+          "default": "0",
+          "description": "Начало X"
+        },
+        {
+          "name": "y0",
+          "default": "0",
+          "description": "Начало Y"
+        },
+        {
+          "name": "x1",
+          "default": "50",
+          "description": "Конец X"
+        },
+        {
+          "name": "y1",
+          "default": "50",
+          "description": "Конец Y"
+        },
+        {
+          "name": "step",
+          "default": "3",
+          "description": "Шаг строк"
+        },
+        {
+          "name": "z",
+          "default": "-1",
+          "description": "Глубина"
+        },
+        {
+          "name": "f",
+          "default": "150",
+          "description": "Подача"
+        }
+      ],
+      "body": [
+        {
+          "mnemonic": "VAR",
+          "raw": "",
+          "params": {
+            "name": "#320",
+            "value": "0"
+          }
+        },
+        {
+          "mnemonic": "LABEL",
+          "raw": "",
+          "params": {
+            "name": "ROW"
+          }
+        },
+        {
+          "mnemonic": "RAPID",
+          "raw": "",
+          "params": {
+            "x": "{x0}",
+            "y": "{y0 + #320*step}",
+            "z": 5
+          }
+        },
+        {
+          "mnemonic": "FEED",
+          "raw": "",
+          "params": {
+            "x": "{x0}",
+            "y": "{y0 + #320*step}",
+            "z": "{z}",
+            "f": "{f}"
+          }
+        },
+        {
+          "mnemonic": "FEED",
+          "raw": "",
+          "params": {
+            "x": "{x1}",
+            "y": "{y0 + #320*step}",
+            "z": "{z}",
+            "f": "{f}"
+          }
+        },
+        {
+          "mnemonic": "RAPID",
+          "raw": "",
+          "params": {
+            "x": "{x1}",
+            "y": "{y0 + #320*step}",
+            "z": 5
+          }
+        },
+        {
+          "mnemonic": "VAR_ADD",
+          "raw": "",
+          "params": {
+            "name": "#320",
+            "delta": "1"
+          }
+        },
+        {
+          "mnemonic": "IF",
+          "raw": "",
+          "params": {
+            "lhs": "{y0 + #320*step}",
+            "op": "LE",
+            "rhs": "{y1}",
+            "target": "ROW"
+          }
+        }
+      ]
+    },
+    {
+      "name": "QUADCUT",
+      "title": "Квадратное углубление",
+      "description": "",
+      "params": [
+        {
+          "name": "X1",
+          "default": "0",
+          "description": "координата X1"
+        },
+        {
+          "name": "Y1",
+          "default": "0",
+          "description": "координата Y1"
+        },
+        {
+          "name": "X2",
+          "default": "0",
+          "description": "координата X2"
+        },
+        {
+          "name": "Y2",
+          "default": "0",
+          "description": "координата Y2"
+        },
+        {
+          "name": "Z",
+          "default": "0",
+          "description": "ось Z"
+        },
+        {
+          "name": "D",
+          "default": "0",
+          "description": "диаметр инструмента"
+        },
+        {
+          "name": "F",
+          "default": "0",
+          "description": "скорость подачи"
+        }
+      ],
+      "body": [
+        {
+          "mnemonic": "VAR",
+          "raw": "",
+          "params": {
+            "name": "DX",
+            "value": "{X2-X1}"
+          }
+        },
+        {
+          "mnemonic": "VAR",
+          "raw": "",
+          "params": {
+            "name": "DY",
+            "value": "{Y2-Y1}"
+          }
+        },
+        {
+          "mnemonic": "VAR",
+          "raw": "",
+          "params": {
+            "name": "STEPX",
+            "value": "{DX\/(D-D\/6)}"
+          }
+        },
+        {
+          "mnemonic": "VAR",
+          "raw": "",
+          "params": {
+            "name": "STEPY",
+            "value": "{DY\/(D-D\/6)}"
+          }
+        },
+        {
+          "mnemonic": "VAR",
+          "raw": "",
+          "params": {
+            "name": "XMID",
+            "value": "{(X2+X1)\/2}"
+          }
+        },
+        {
+          "mnemonic": "VAR",
+          "raw": "",
+          "params": {
+            "name": "YMID",
+            "value": "{(Y2+Y1)\/2}"
+          }
+        },
+        {
+          "mnemonic": "VAR",
+          "raw": "",
+          "params": {
+            "name": "XSTEPS",
+            "value": "{DX\/2\/STEPX}"
+          }
+        },
+        {
+          "mnemonic": "VAR",
+          "raw": "",
+          "params": {
+            "name": "YSTEPS",
+            "value": "{DY\/2\/STEPY}"
+          }
+        },
+        {
+          "mnemonic": "LABEL",
+          "raw": "",
+          "params": {
+            "name": "QUADLOOP"
+          }
+        },
+        {
+          "mnemonic": "IF",
+          "raw": "",
+          "params": {
+            "lhs": "XSTEPS",
+            "op": "LE",
+            "rhs": "0",
+            "target": "ENDLOOP"
+          }
+        },
+        {
+          "mnemonic": "IF",
+          "raw": "",
+          "params": {
+            "lhs": "YSTEPS",
+            "op": "LE",
+            "rhs": "0",
+            "target": "ENDLOOP"
+          }
+        },
+        {
+          "mnemonic": "FEED",
+          "raw": "",
+          "params": {
+            "x": "X1",
+            "y": "Y1",
+            "z": "Z",
+            "f": "F"
+          }
+        },
+        {
+          "mnemonic": "FEED",
+          "raw": "",
+          "params": {
+            "x": "X2",
+            "y": "Y1",
+            "z": "Z",
+            "f": "F"
+          }
+        },
+        {
+          "mnemonic": "FEED",
+          "raw": "",
+          "params": {
+            "x": "X2",
+            "y": "Y2",
+            "z": "Z",
+            "f": "F"
+          }
+        },
+        {
+          "mnemonic": "FEED",
+          "raw": "",
+          "params": {
+            "x": "X1",
+            "y": "Y2",
+            "z": "Z",
+            "f": "F"
+          }
+        },
+        {
+          "mnemonic": "FEED",
+          "raw": "",
+          "params": {
+            "x": "X1",
+            "y": "Y1",
+            "z": "Z",
+            "f": "F"
+          }
+        },
+        {
+          "mnemonic": "VAR",
+          "raw": "",
+          "params": {
+            "name": "X1",
+            "value": "{X1+DX}"
+          }
+        },
+        {
+          "mnemonic": "VAR",
+          "raw": "",
+          "params": {
+            "name": "X2",
+            "value": "{X2-DX}"
+          }
+        },
+        {
+          "mnemonic": "VAR",
+          "raw": "",
+          "params": {
+            "name": "Y1",
+            "value": "{Y1+DY}"
+          }
+        },
+        {
+          "mnemonic": "VAR",
+          "raw": "",
+          "params": {
+            "name": "Y2",
+            "value": "{Y2-DY}"
+          }
+        },
+        {
+          "mnemonic": "VAR",
+          "raw": "",
+          "params": {
+            "name": "XSTEPS",
+            "value": "{XSTEPS-1}"
+          }
+        },
+        {
+          "mnemonic": "VAR",
+          "raw": "",
+          "params": {
+            "name": "YSTEPS",
+            "value": "{YSTEPS-1}"
+          }
+        },
+        {
+          "mnemonic": "GOTO",
+          "raw": "",
+          "params": {
+            "target": "QUADLOOP"
+          }
+        },
+        {
+          "mnemonic": "LABEL",
+          "raw": "",
+          "params": {
+            "name": "ENDLOOP"
+          }
+        }
+      ]
+    }
+  ],
+  "settings": {
+    "autoVoxelXy": false,
+    "voxelXy": 1.5,
+    "voxelZ": 1,
+    "showToolpath": true,
+    "showMaterial": true,
+    "shadingMode": "SOLID",
+    "transparency": 0.44999998807907104,
+    "rapidDash": true,
+    "ignoreRapidInMaterial": false,
+    "unrollLoops": false,
+    "stepLimit": 0
+  },
+  "gcodeLines": [
+    "%",
+    "(generated by Mach3 G-Code Editor for Android)",
+    "(Var map: #100=W, #101=L, #102=STEP, #103=PASS, #104=DEPTH, #105=X1, #106=Y1, #107=X2, #108=Y2, #109=Z, #110=D, #111=F, #112=DX, #113=DY, #114=XSTEPS, #115=YSTEPS)",
+    "N0010 G21",
+    "N0020 G90",
+    "N0030 G17",
+    "N0040 #100 = 60 (W)",
+    "N0050 #101 = 100 (L)",
+    "N0060 #102 = 5 (STEP)",
+    "N0070 #103 = [FIX[#100 \/ #102] + 1] (PASS)",
+    "N0080 #104 = -1 (DEPTH)",
+    "N0090 S18000 M3",
+    "N0100 #105 = 52 (X1)",
+    "N0110 #106 = 60 (Y1)",
+    "N0120 #107 = 0 (X2)",
+    "N0130 #108 = 0 (Y2)",
+    "N0140 #109 = -3 (Z)",
+    "N0150 #110 = 6 (D)",
+    "N0160 #111 = 1000 (F)",
+    "N0170 #112 = [#107 - #105] (DX)",
+    "N0180 #113 = [#108 - #106] (DY)",
+    "N0190 #114 = [#112 \/ 2 \/ [#110 - #110 \/ 6]] (XSTEPS)",
+    "N0200 #115 = [#113 \/ 2 \/ [#110 - #110 \/ 6]] (YSTEPS)",
+    "N0210 (LABEL QUADLOOP)",
+    "N0220 IF [#114 LE 0] GOTO 360",
+    "N0230 IF [#115 LE 0] GOTO 360",
+    "N0240 G1 X#105 Y#106 Z#109 F#111",
+    "N0250 G1 X#107 Y#106 Z#109 F#111",
+    "N0260 G1 X#107 Y#108 Z#109 F#111",
+    "N0270 G1 X#105 Y#108 Z#109 F#111",
+    "N0280 G1 X#105 Y#106 Z#109 F#111",
+    "N0290 #105 = [#105 + [#110 - #110 \/ 6]] (X1)",
+    "N0300 #107 = [#107 - [#110 - #110 \/ 6]] (X2)",
+    "N0310 #106 = [#106 + [#110 - #110 \/ 6]] (Y1)",
+    "N0320 #108 = [#108 - [#110 - #110 \/ 6]] (Y2)",
+    "N0330 #114 = [#114 - 1] (XSTEPS)",
+    "N0340 #115 = [#115 - 1] (YSTEPS)",
+    "N0350 GOTO 210",
+    "N0360 (LABEL ENDLOOP)",
+    "N0370 M5",
+    "N0380 M9",
+    "N0390 G0 Z20.000",
+    "N0400 M30",
+    "%"
+  ]
+}
