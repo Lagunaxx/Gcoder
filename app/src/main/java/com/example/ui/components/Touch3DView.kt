@@ -1,6 +1,6 @@
 package com.example.ui.components
 
-import android.opengl.GLSurfaceView
+import com.example.ui.components.gl.CncGLTextureView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -113,12 +113,12 @@ fun Touch3DView(
     var isBuildingMesh by remember { mutableStateOf(false) }
 
     val renderer = remember { CncGLRenderer() }
-    var glSurfaceView by remember { mutableStateOf<GLSurfaceView?>(null) }
+    var glView by remember { mutableStateOf<CncGLTextureView?>(null) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    // Properly tie GLSurfaceView lifecycle to host Activity/Fragment lifecycle
-    DisposableEffect(lifecycleOwner, glSurfaceView) {
-        val view = glSurfaceView
+    // Properly tie GL TextureView lifecycle to host Activity/Fragment lifecycle
+    DisposableEffect(lifecycleOwner, glView) {
+        val view = glView
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> view?.onResume()
@@ -165,7 +165,7 @@ fun Touch3DView(
     val latestShadingMode by rememberUpdatedState(shadingMode)
     val latestTransparency by rememberUpdatedState(transparency)
 
-    fun syncRendererAndRender(view: GLSurfaceView? = glSurfaceView) {
+    fun syncRendererAndRender(view: CncGLTextureView? = glView) {
         val (curBounds, curLimit, curSeg) = latestState
         val curShowToolpath = latestShowToolpath
         renderer.azimuth = cameraState.azimuth
@@ -197,7 +197,7 @@ fun Touch3DView(
     }
 
     // Observe camera changes from any source (gestures, buttons, presets) and redraw immediately
-    LaunchedEffect(cameraState, glSurfaceView) {
+    LaunchedEffect(cameraState, glView) {
         snapshotFlow {
             listOf(
                 cameraState.azimuth,
@@ -212,7 +212,7 @@ fun Touch3DView(
     }
 
     // Observe playback step and display setting changes and redraw immediately
-    LaunchedEffect(activeLimit, activeSeg, effectiveBounds, showToolpath, showMaterial, shadingMode, transparency, glSurfaceView) {
+    LaunchedEffect(activeLimit, activeSeg, effectiveBounds, showToolpath, showMaterial, shadingMode, transparency, glView) {
         syncRendererAndRender()
     }
 
@@ -366,19 +366,15 @@ fun Touch3DView(
                 }
             }
     ) {
-        // Hardware-accelerated OpenGL ES 2.0 Surface
+        // Hardware-accelerated OpenGL ES 2.0 TextureView (composites seamlessly with Compose resizes)
         AndroidView(
             factory = { context ->
-                GLSurfaceView(context).apply {
-                    setEGLContextClientVersion(2)
-                    preserveEGLContextOnPause = true
-                    setRenderer(renderer)
-                    renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
-                    glSurfaceView = this
+                CncGLTextureView(context, renderer).also {
+                    glView = it
                 }
             },
             update = { view ->
-                glSurfaceView = view
+                glView = view
                 syncRendererAndRender(view)
             },
             modifier = Modifier.fillMaxSize()
