@@ -115,8 +115,11 @@ fun ToolsTab(
                                 )
                             }
                             Spacer(modifier = Modifier.height(2.dp))
+                            val diaText = if (tool.diameterExpr.isNotBlank()) "Ø ${com.example.core.FormulaEval.formatCleanNumber(tool.diameter)} мм (${tool.diameterExpr})" else "Ø ${com.example.core.FormulaEval.formatCleanNumber(tool.diameter)} мм"
+                            val feedText = if (tool.feedExpr.isNotBlank()) "F: ${com.example.core.FormulaEval.formatCleanNumber(tool.feed)} (${tool.feedExpr})" else "F: ${tool.feed.toInt()} мм/мин"
+                            val rpmText = if (tool.rpmExpr.isNotBlank()) "${tool.rpm} (${tool.rpmExpr})" else "${tool.rpm} об/мин"
                             Text(
-                                text = "Ø ${tool.diameter} мм • F: ${tool.feed.toInt()} мм/мин • ${tool.rpm} об/мин",
+                                text = "$diaText • $feedText • $rpmText",
                                 color = Color(0xFF94A3B8),
                                 fontSize = 12.sp
                             )

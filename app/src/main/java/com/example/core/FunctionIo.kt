@@ -485,4 +485,46 @@ object FunctionIo {
         val args = orderedCallArgs(cmd, fn).joinToString(", ") { it.second }
         return if (includeMode) "$name($args) [$mode]" else "$name($args)"
     }
+
+    /**
+     * Atomically writes the full function library JSON to [file] (temp file + rename).
+     */
+    fun saveLibraryToFile(file: java.io.File, functions: List<FunctionDef>): Boolean {
+        return try {
+            file.parentFile?.mkdirs()
+            val tmp = java.io.File(file.parentFile, "${file.name}.tmp")
+            tmp.writeText(exportLibraryJson(functions), Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                file.writeText(tmp.readText(Charsets.UTF_8), Charsets.UTF_8)
+                tmp.delete()
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Reads a persisted function library from [file].
+     * Returns `null` when the file does not exist or is unreadable/corrupt;
+     * returns an empty list if the file explicitly contains `"functions": []`.
+     */
+    fun loadLibraryFromFile(file: java.io.File): List<FunctionDef>? {
+        if (!file.exists()) return null
+        return try {
+            val text = file.readText(Charsets.UTF_8).trim()
+            if (text.isEmpty()) return null
+            val parsed = JsonReader.of(Buffer().writeUtf8(text)).use { reader ->
+                readAny(reader)
+            } as? Map<*, *> ?: return null
+            val arr = parsed["functions"] as? List<*> ?: return null
+            val result = mutableListOf<FunctionDef>()
+            for (item in arr) {
+                (item as? Map<*, *>)?.let { result.add(mapToFunction(it)) }
+            }
+            result
+        } catch (_: Exception) {
+            null
+        }
+    }
 }

@@ -24,7 +24,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import java.util.Locale
+import com.example.core.FormulaEval
 import com.example.model.*
+import com.example.ui.dialogs.AutocompleteHelper
+import com.example.ui.dialogs.AutocompleteMode
+import com.example.ui.dialogs.AutocompleteOutlinedTextField
 
 @Composable
 fun MoreTab(
@@ -36,6 +40,7 @@ fun MoreTab(
     settings: SimSettings,
     evaluatedVars: Map<String, Double>,
     varAddressMap: Map<String, Int> = emptyMap(),
+    commands: List<Command> = emptyList(),
     onAddVar: () -> Unit,
     onEditVar: (UserVar) -> Unit,
     onDeleteVar: (UserVar) -> Unit,
@@ -513,37 +518,67 @@ fun MoreTab(
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Text("Размер ячейки сетки (вводимая величина):", color = Color(0xFF38BDF8), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                 Spacer(modifier = Modifier.height(4.dp))
+                                val gridSuggestions = remember(variables, evaluatedVars, commands) {
+                                    AutocompleteHelper.collectProjectVariables(variables, evaluatedVars, commands)
+                                }
                                 var gridInputText by remember(settings.voxelXy) {
                                     mutableStateOf(String.format(Locale.US, "%.2f", settings.voxelXy).trimEnd('0').trimEnd('.'))
                                 }
-                                val parsedGridInput = gridInputText.replace(',', '.').toDoubleOrNull()
-                                val isGridValid = parsedGridInput != null && parsedGridInput in 0.1..20.0
+                                val gridEval = remember(gridInputText, evaluatedVars) {
+                                    val t = gridInputText.trim()
+                                    if (t.isEmpty()) Triple(null, null, false)
+                                    else {
+                                        val fe = FormulaEval(evaluatedVars)
+                                        val v = fe.resolveNumber(t)
+                                        Triple(if (fe.lastError == null) v else null, fe.lastError, !FormulaEval.isPlainNumberLiteral(t))
+                                    }
+                                }
+                                val parsedGridInput = gridEval.first
+                                val gridEvalError = gridEval.second
+                                val isGridExpr = gridEval.third
+                                val isGridValid = parsedGridInput != null && gridEvalError == null && parsedGridInput in 0.1..20.0
 
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    OutlinedTextField(
+                                    AutocompleteOutlinedTextField(
                                         value = gridInputText,
                                         onValueChange = {
                                             gridInputText = it
-                                            val p = it.replace(',', '.').toDoubleOrNull()
-                                            if (p != null && p in 0.1..20.0) {
+                                            val fe = FormulaEval(evaluatedVars)
+                                            val p = fe.resolveNumber(it)
+                                            if (it.isNotBlank() && fe.lastError == null && p in 0.1..20.0) {
                                                 onUpdateSettings(settings.copy(voxelXy = p, autoVoxelXy = false))
                                             }
                                         },
+                                        suggestions = gridSuggestions,
+                                        mode = AutocompleteMode.EXPRESSION,
                                         label = { Text("Размер ячейки (мм)") },
-                                        placeholder = { Text("например: 1.0 или 0.75") },
-                                        singleLine = true,
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        placeholder = { Text("например: 1.0 или STEP/10") },
                                         isError = !isGridValid && gridInputText.isNotBlank(),
+                                        supportingText = when {
+                                            gridEvalError != null && gridInputText.isNotBlank() -> {
+                                                { Text(gridEvalError, color = Color(0xFFEF4444), fontSize = 10.sp) }
+                                            }
+                                            !isGridValid && gridInputText.isNotBlank() -> {
+                                                { Text("Диапазон: 0.1..20.0 мм", color = Color(0xFFEF4444), fontSize = 10.sp) }
+                                            }
+                                            isGridValid && isGridExpr && parsedGridInput != null -> {
+                                                {
+                                                    Text(
+                                                        "= ${FormulaEval.formatCleanNumber(parsedGridInput)} мм",
+                                                        color = Color(0xFF34D399),
+                                                        fontSize = 10.sp,
+                                                        fontFamily = FontFamily.Monospace
+                                                    )
+                                                }
+                                            }
+                                            else -> null
+                                        },
                                         modifier = Modifier.weight(1f),
-                                        colors = OutlinedTextFieldDefaults.colors(
-                                            focusedTextColor = Color.White,
-                                            unfocusedTextColor = Color.White,
-                                            focusedBorderColor = Color(0xFF38BDF8),
-                                            unfocusedBorderColor = Color(0xFF475569)
-                                        )
+                                        fieldModifier = Modifier.testTag("settings_grid_input"),
+                                        popupTestTag = "settings_grid_popup"
                                     )
 
                                     Spacer(modifier = Modifier.width(6.dp))

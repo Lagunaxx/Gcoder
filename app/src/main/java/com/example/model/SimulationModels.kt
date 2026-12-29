@@ -25,7 +25,8 @@ data class Segment(
     var collisionReason: String = "",
     val spindleOn: Boolean = true,
     val cmdIndex: Int = -1,
-    val executedIndex: Int = -1
+    val executedIndex: Int = -1,
+    val probe: Boolean = false
 )
 
 data class CollisionInfo(
@@ -49,7 +50,9 @@ data class SimulationStats(
     val removedVolumeCm3: Double = 0.0,
     val a: Double = 0.0,
     val b: Double = 0.0,
-    val c: Double = 0.0
+    val c: Double = 0.0,
+    val usedGpu: Boolean = false,
+    val computeTimeMs: Long = 0L
 )
 
 data class SimSettings(

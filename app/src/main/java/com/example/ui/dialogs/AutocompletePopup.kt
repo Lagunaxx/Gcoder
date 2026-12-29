@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Label
@@ -239,6 +240,9 @@ fun AutocompleteOutlinedTextField(
     showClearButton: Boolean = false,
     clearContentDescription: String = "Очистить",
     onClear: (() -> Unit)? = null,
+    isError: Boolean = false,
+    supportingText: (@Composable () -> Unit)? = null,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     colors: TextFieldColors = OutlinedTextFieldDefaults.colors(
         focusedTextColor = Color.White,
         unfocusedTextColor = Color.White,
@@ -291,6 +295,9 @@ fun AutocompleteOutlinedTextField(
             },
             label = label,
             placeholder = placeholder,
+            isError = isError,
+            supportingText = supportingText,
+            keyboardOptions = keyboardOptions,
             trailingIcon = when {
                 mode == AutocompleteMode.LABEL && suggestions.isNotEmpty() -> {
                     {

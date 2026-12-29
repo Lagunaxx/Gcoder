@@ -430,15 +430,29 @@ class GCodeGenerator(
                     } else {
                         currentTool = t
                         emitLine(targetOut, targetRef, "T${t.number} M6 (tool: ${t.name})", cmdIdx)
-                        emitLine(targetOut, targetRef, "S${t.rpm} M3", cmdIdx)
+                        val rpmOut = if (!unrollLoops && t.rpmExpr.isNotBlank() && FormulaEval.hasVariableOrHash(t.rpmExpr)) {
+                            fmtExpr(t.rpmExpr)
+                        } else {
+                            t.rpm.toString()
+                        }
+                        emitLine(targetOut, targetRef, "S$rpmOut M3", cmdIdx)
                     }
                     return
                 }
                 "SPIN" -> {
                     if (i(p["on"] ?: 1) != 0) {
                         val ccw = if (hasParam(p, "ccw")) i(p["ccw"]) != 0 else false
-                        val rpm = if (hasParam(p, "rpm")) i(p["rpm"]) else (currentTool?.rpm ?: 8000)
-                        emitLine(targetOut, targetRef, "S$rpm M${if (ccw) "4" else "3"}", cmdIdx)
+                        val rpmOut = if (hasParam(p, "rpm")) {
+                            fmtExpr(p["rpm"])
+                        } else {
+                            val t = currentTool
+                            if (!unrollLoops && t != null && t.rpmExpr.isNotBlank() && FormulaEval.hasVariableOrHash(t.rpmExpr)) {
+                                fmtExpr(t.rpmExpr)
+                            } else {
+                                (t?.rpm ?: 8000).toString()
+                            }
+                        }
+                        emitLine(targetOut, targetRef, "S$rpmOut M${if (ccw) "4" else "3"}", cmdIdx)
                     } else {
                         emitLine(targetOut, targetRef, "M5", cmdIdx)
                     }

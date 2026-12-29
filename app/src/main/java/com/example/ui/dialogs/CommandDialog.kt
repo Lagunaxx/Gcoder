@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.example.core.CommandsDef
+import com.example.core.FormulaEval
 import com.example.core.FunctionIo
 import com.example.model.Command
 import com.example.model.FunctionDef
@@ -354,6 +355,15 @@ fun CommandDialog(
                                         "выберите или введите метку"
                                     else -> null
                                 }
+                                val exprEval = remember(curVal, knownVariables, acMode) {
+                                    if (acMode == AutocompleteMode.EXPRESSION && curVal.isNotBlank() && !FormulaEval.isPlainNumberLiteral(curVal)) {
+                                        val fe = FormulaEval(knownVariables)
+                                        val v = fe.resolveNumber(curVal)
+                                        Pair(v, fe.lastError)
+                                    } else {
+                                        null
+                                    }
+                                }
                                 AutocompleteOutlinedTextField(
                                     value = curVal,
                                     onValueChange = { paramValues[p.name] = it },
@@ -367,6 +377,21 @@ fun CommandDialog(
                                     },
                                     placeholder = placeholderText?.let { txt ->
                                         { Text(txt, fontSize = 12.sp, color = Color(0xFF64748B)) }
+                                    },
+                                    isError = exprEval?.second != null,
+                                    supportingText = exprEval?.let { (v, err) ->
+                                        {
+                                            if (err != null) {
+                                                Text(err, color = Color(0xFFEF4444), fontSize = 10.sp)
+                                            } else {
+                                                Text(
+                                                    "= ${FormulaEval.formatCleanNumber(v)}",
+                                                    color = Color(0xFF34D399),
+                                                    fontSize = 10.sp,
+                                                    fontFamily = FontFamily.Monospace
+                                                )
+                                            }
+                                        }
                                     },
                                     showClearButton = isOptional,
                                     clearContentDescription = "Убрать ось",
@@ -455,7 +480,7 @@ fun CommandDialog(
                                         if (rawStr.isNullOrEmpty()) return@forEach
                                     }
                                     val strVal = (rawStr?.takeIf { it.isNotEmpty() } ?: p.defaultVal.toString()).trim()
-                                    val normalizedNum = strVal.replace(',', '.')
+                                    val normalizedNum = FormulaEval.normalizeStandaloneDecimal(strVal)
                                     when (p.type) {
                                         "int" -> {
                                             val num = normalizedNum.toIntOrNull()

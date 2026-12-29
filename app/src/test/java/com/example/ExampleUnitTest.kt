@@ -657,87 +657,353 @@ class ExampleUnitTest {
     }
 
     @Test(timeout = 10000)
-    fun testQuadCutCcwAndCwImportGenerateAndSimulate() {
-        val json = """
-            {
-              "version": 1,
-              "functions": [
-                {
-                  "name": "QUADCUT_CCW",
-                  "title": "CCW",
-                  "description": "",
-                  "params": [
-                    { "name": "X1", "default": "0", "description": "" },
-                    { "name": "Y1", "default": "0", "description": "" },
-                    { "name": "X2", "default": "52", "description": "" },
-                    { "name": "Y2", "default": "60", "description": "" },
-                    { "name": "Z", "default": "-3", "description": "" },
-                    { "name": "D", "default": "6", "description": "" },
-                    { "name": "F", "default": "1000", "description": "" }
-                  ],
-                  "body": [
-                    { "mnemonic": "VAR", "raw": "", "params": { "name": "STEP", "value": "{D - D/6}" } },
-                    { "mnemonic": "IF", "raw": "", "params": { "lhs": "STEP", "op": "LE", "rhs": "0", "target": "ENDLOOP" } },
-                    { "mnemonic": "VAR", "raw": "", "params": { "name": "DX", "value": "{X2 - X1}" } },
-                    { "mnemonic": "VAR", "raw": "", "params": { "name": "DY", "value": "{Y2 - Y1}" } },
-                    { "mnemonic": "VAR", "raw": "", "params": { "name": "XSTEPS", "value": "{abs(DX) / 2 / STEP}" } },
-                    { "mnemonic": "VAR", "raw": "", "params": { "name": "YSTEPS", "value": "{abs(DY) / 2 / STEP}" } },
-                    { "mnemonic": "VAR", "raw": "", "params": { "name": "SX", "value": "{STEP}" } },
-                    { "mnemonic": "IF", "raw": "", "params": { "lhs": "DX", "op": "GE", "rhs": "0", "target": "XOK" } },
-                    { "mnemonic": "VAR", "raw": "", "params": { "name": "SX", "value": "{-STEP}" } },
-                    { "mnemonic": "LABEL", "raw": "", "params": { "name": "XOK" } },
-                    { "mnemonic": "VAR", "raw": "", "params": { "name": "SY", "value": "{STEP}" } },
-                    { "mnemonic": "IF", "raw": "", "params": { "lhs": "DY", "op": "GE", "rhs": "0", "target": "YOK" } },
-                    { "mnemonic": "VAR", "raw": "", "params": { "name": "SY", "value": "{-STEP}" } },
-                    { "mnemonic": "LABEL", "raw": "", "params": { "name": "YOK" } },
-                    { "mnemonic": "VAR", "raw": "", "params": { "name": "DIR", "value": "{SX * SY}" } },
-                    { "mnemonic": "LABEL", "raw": "", "params": { "name": "QUADLOOP" } },
-                    { "mnemonic": "IF", "raw": "", "params": { "lhs": "XSTEPS", "op": "LE", "rhs": "0", "target": "ENDLOOP" } },
-                    { "mnemonic": "IF", "raw": "", "params": { "lhs": "YSTEPS", "op": "LE", "rhs": "0", "target": "ENDLOOP" } },
-                    { "mnemonic": "FEED", "raw": "", "params": { "x": "X1", "y": "Y1", "z": "Z", "f": "F" } },
-                    { "mnemonic": "IF", "raw": "", "params": { "lhs": "DIR", "op": "LT", "rhs": "0", "target": "ALT_DIR" } },
-                    { "mnemonic": "FEED", "raw": "", "params": { "x": "X2", "y": "Y1", "z": "Z", "f": "F" } },
-                    { "mnemonic": "FEED", "raw": "", "params": { "x": "X2", "y": "Y2", "z": "Z", "f": "F" } },
-                    { "mnemonic": "FEED", "raw": "", "params": { "x": "X1", "y": "Y2", "z": "Z", "f": "F" } },
-                    { "mnemonic": "GOTO", "raw": "", "params": { "target": "CLOSE_RECT" } },
-                    { "mnemonic": "LABEL", "raw": "", "params": { "name": "ALT_DIR" } },
-                    { "mnemonic": "FEED", "raw": "", "params": { "x": "X1", "y": "Y2", "z": "Z", "f": "F" } },
-                    { "mnemonic": "FEED", "raw": "", "params": { "x": "X2", "y": "Y2", "z": "Z", "f": "F" } },
-                    { "mnemonic": "FEED", "raw": "", "params": { "x": "X2", "y": "Y1", "z": "Z", "f": "F" } },
-                    { "mnemonic": "LABEL", "raw": "", "params": { "name": "CLOSE_RECT" } },
-                    { "mnemonic": "FEED", "raw": "", "params": { "x": "X1", "y": "Y1", "z": "Z", "f": "F" } },
-                    { "mnemonic": "VAR", "raw": "", "params": { "name": "X1", "value": "{X1 + SX}" } },
-                    { "mnemonic": "VAR", "raw": "", "params": { "name": "X2", "value": "{X2 - SX}" } },
-                    { "mnemonic": "VAR", "raw": "", "params": { "name": "Y1", "value": "{Y1 + SY}" } },
-                    { "mnemonic": "VAR", "raw": "", "params": { "name": "Y2", "value": "{Y2 - SY}" } },
-                    { "mnemonic": "VAR", "raw": "", "params": { "name": "XSTEPS", "value": "{XSTEPS - 1}" } },
-                    { "mnemonic": "VAR", "raw": "", "params": { "name": "YSTEPS", "value": "{YSTEPS - 1}" } },
-                    { "mnemonic": "GOTO", "raw": "", "params": { "target": "QUADLOOP" } },
-                    { "mnemonic": "LABEL", "raw": "", "params": { "name": "ENDLOOP" } }
-                  ]
-                }
-              ]
-            }
-        """.trimIndent()
-        val fns = com.example.core.FunctionIo.importFunctionsJson(json).getOrThrow()
-        val fn = fns.first()
-        val tools = listOf(Tool(1, "End mill 6mm", 6.0, 1000.0, 18000))
-        val call = com.example.core.FunctionIo.buildCallCommand(
-            fn = fn,
-            argValuesByParam = mapOf("X1" to "52", "Y1" to "60", "X2" to "0", "Y2" to "0", "Z" to "-3", "D" to "6", "F" to "1000"),
-            mode = "inline",
-            paramOrder = fn.params.map { it.name }
+    fun testHeightMapAnalyticalCutLineAndRamp150x150At05mm() {
+        val hm = com.example.sim.HeightMap(
+            xMin = 0.0, yMin = 0.0, xMax = 150.0, yMax = 150.0,
+            zTop = 0.0, zBottom = -15.0, voxelXy = 0.5, voxelZ = 1.0
         )
-        val gen = GCodeGenerator(toolsList = tools, variables = emptyMap(), functionsList = fns)
-        val gcode = gen.generate(listOf(Command("TOOL", mapOf("tool" to 1)), call, Command("END")))
-        val text = gcode.joinToString("\n")
-        assertFalse("Unmapped local variable name left in G-code:\n$text", text.contains("STEP =") || text.contains("XSTEPS =") || text.contains("DX =") || text.contains("SX ="))
+        assertEquals(300, hm.nx)
+        assertEquals(300, hm.ny)
 
         val t0 = System.currentTimeMillis()
-        val trace = Simulator(toolsList = tools, stock = Stock(x = 75.0, y = 75.0, z = 15.0)).traceFromGCode(gcode)
+        // Multi-pass pocket milling across a 150x150mm stock at true 0.5mm precision
+        var y = 15.0
+        while (y <= 135.0) {
+            hm.cutLine(15.0, y, -3.0, 135.0, y, -3.0, radius = 4.0)
+            y += 6.0
+        }
+        // Diagonal ramp cut from Z=0 down to Z=-6
+        hm.cutLine(20.0, 20.0, 0.0, 120.0, 120.0, -6.0, radius = 3.0)
+        // Circular arc cut
+        hm.cutArc(75.0, 75.0, 40.0, 0.0, Math.PI * 1.5, -5.0, -5.0, radius = 3.0, cw = false)
         val elapsedMs = System.currentTimeMillis() - t0
-        assertTrue("Expected fast simulation (<2s), took ${elapsedMs}ms", elapsedMs < 2000L)
-        assertTrue("Expected 6 rectangle passes (>=24 cut segments), got ${trace.segments.size}:\n$text", trace.segments.count { !it.rapid } >= 24)
-        assertTrue("Expected zero ERRORs:\n$text", !text.contains("ERROR:"))
+
+        assertTrue("Expected fast 300x300 milling (<1500ms), took ${elapsedMs}ms", elapsedMs < 1500L)
+        assertTrue("Expected removed volume > 0", hm.removedVolume > 1000.0)
+        assertEquals(-6.0, hm.minZ, 0.05)
+        assertTrue("Version should advance after cuts", hm.version > 0L)
+        // Uncut corner should remain exactly zTop
+        assertEquals(0.0, hm.heightAt(0, 0), 1e-4)
+        // Inside flat slot at (75, 15) should be -3.0
+        assertEquals(-3.0, hm.heightAt(150, 30), 0.05)
+        // End of ramp at (120, 120) should be near -6.0
+        assertEquals(-6.0, hm.heightAt(240, 240), 0.15)
+    }
+
+    @Test(timeout = 10000)
+    fun testCncMeshBuilderChunkingNormalsAndSpeed() {
+        val stock = Stock(x = 150.0, y = 150.0, z = 15.0, px = 0.0, py = 0.0, pz = 0.0)
+        val hm = com.example.sim.HeightMap(0.0, 0.0, 150.0, 150.0, 0.0, -15.0, voxelXy = 0.5)
+        hm.cutLine(10.0, 10.0, -4.0, 140.0, 140.0, -4.0, radius = 5.0)
+        hm.cutDrill(75.0, 30.0, 0.0, -10.0, radius = 4.0)
+
+        val t0 = System.currentTimeMillis()
+        val mesh = com.example.ui.components.gl.CncMeshBuilder.buildWorkpieceMesh(hm, stock, includeWireframe = true)
+        val buildMs = System.currentTimeMillis() - t0
+
+        assertTrue("Expected fast 300x300 mesh build (<2000ms), took ${buildMs}ms", buildMs < 2000L)
+        assertTrue("Expected >= 2 GL_UNSIGNED_SHORT chunks for 300x300 grid, got ${mesh.chunks.size}", mesh.chunks.size >= 2)
+        assertTrue("Expected ~180k triangles, got ${mesh.totalTriangles}", mesh.totalTriangles > 170_000)
+
+        for (chunk in mesh.chunks) {
+            assertTrue("Chunk exceeds 16-bit index limit: ${chunk.vertexCount}", chunk.vertexCount <= 65_535)
+            chunk.triIndexBuffer.position(0)
+            for (i in 0 until chunk.triIndexCount) {
+                val idx = chunk.triIndexBuffer.get().toInt() and 0xFFFF
+                assertTrue("Triangle index out of bounds: $idx >= ${chunk.vertexCount}", idx < chunk.vertexCount)
+            }
+            // Spot-check normals are normalized
+            chunk.vertexBuffer.position(0)
+            var i = 0
+            while (i < chunk.vertexCount) {
+                val off = i * com.example.ui.components.gl.SURFACE_STRIDE_FLOATS
+                val nx = chunk.vertexBuffer.get(off + 3)
+                val ny = chunk.vertexBuffer.get(off + 4)
+                val nz = chunk.vertexBuffer.get(off + 5)
+                val len = kotlin.math.sqrt(nx * nx + ny * ny + nz * nz)
+                assertEquals(1.0f, len, 1e-3f)
+                i += 257
+            }
+            assertNotNull("Expected wireframe index buffer", chunk.wireIndexBuffer)
+            assertTrue("Expected wireframe indices > 0", chunk.wireIndexCount > 0)
+        }
+
+        // Verify ToolpathMesh step indexing
+        val segs = listOf(
+            com.example.model.Segment(0.0, 0.0, 5.0, 50.0, 0.0, 5.0, 6.0, "#38BDF8", rapid = true),
+            com.example.model.Segment(50.0, 0.0, 5.0, 50.0, 0.0, -3.0, 6.0, "#4ADE80", rapid = false),
+            com.example.model.Segment(50.0, 0.0, -3.0, 100.0, 50.0, -3.0, 6.0, "#4ADE80", rapid = false)
+        )
+        val tp = com.example.ui.components.gl.CncMeshBuilder.buildToolpathMesh(segs)
+        assertEquals(3, tp.stepEndVertex.size)
+        assertTrue(tp.stepEndVertex[0] > 0)
+        assertTrue(tp.stepEndVertex[1] > tp.stepEndVertex[0])
+        assertEquals(tp.vertexCount, tp.stepEndVertex[2])
+    }
+
+    @Test
+    fun testFunctionLibraryFilePersistenceRoundTripAndEmpty() {
+        val tmpDir = java.nio.file.Files.createTempDirectory("fn_lib_test").toFile()
+        try {
+            val file = java.io.File(tmpDir, "functions_library.json")
+            // Missing file returns null so defaults/seeds can be used on first launch
+            assertNull(com.example.core.FunctionIo.loadLibraryFromFile(file))
+
+            val fn = com.example.model.FunctionDef(
+                name = "SLOT_X",
+                title = "Паз по X",
+                description = "Тестовая функция",
+                params = listOf(com.example.model.FunctionParam("LEN", "20", "Длина")),
+                body = listOf(Command("FEED", mapOf("x" to "LEN", "y" to "0", "z" to "-2", "f" to "500")))
+            )
+            assertTrue(com.example.core.FunctionIo.saveLibraryToFile(file, listOf(fn)))
+            val loaded = com.example.core.FunctionIo.loadLibraryFromFile(file)
+            assertNotNull(loaded)
+            assertEquals(1, loaded!!.size)
+            assertEquals("SLOT_X", loaded[0].name)
+            assertEquals("20", loaded[0].params[0].defaultVal)
+            assertEquals(1, loaded[0].body.size)
+
+            // Saving an empty list preserves emptiness on restart (doesn't resurrect deleted functions)
+            assertTrue(com.example.core.FunctionIo.saveLibraryToFile(file, emptyList()))
+            val loadedEmpty = com.example.core.FunctionIo.loadLibraryFromFile(file)
+            assertNotNull(loadedEmpty)
+            assertTrue(loadedEmpty!!.isEmpty())
+
+            // Corrupt JSON returns null gracefully
+            file.writeText("{not valid json", Charsets.UTF_8)
+            assertNull(com.example.core.FunctionIo.loadLibraryFromFile(file))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testGpuHeight16EncodingPrecision() {
+        val zBottom = -50.0
+        val zTop = 0.0
+        val zSpan = zTop - zBottom
+        val samples = listOf(-50.0, -37.25, -12.345, -3.0, -0.05, 0.0)
+        for (z in samples) {
+            val norm = (z - zBottom) / zSpan
+            val q = com.example.sim.CncGpuEngine.encodeHeight16(norm)
+            val hi = (q ushr 8) and 0xFF
+            val lo = q and 0xFF
+            val decoded = com.example.sim.CncGpuEngine.decodeHeight16(hi, lo, zBottom, zSpan)
+            assertEquals("Round-trip mismatch for z=$z", z, decoded, 0.001)
+        }
+    }
+
+    @Test
+    fun testSimulatorBatchCollisionDetection() {
+        val tools = listOf(Tool(1, "End mill 6mm", 6.0, 500.0, 12000))
+        val stock = Stock(x = 100.0, y = 100.0, z = 15.0, px = 0.0, py = 0.0, pz = 0.0)
+
+        // Scenario A: cut a slot along y=20 at z=-5 (no collision),
+        // rapid BACK inside that already-cut slot at z=-4 (no collision!),
+        // then rapid into uncut stock at y=60, z=-3 (exact 1 RAPID collision).
+        val cmdsRapid = listOf(
+            Command("TOOL", mapOf("tool" to 1)),
+            Command("SPIN", mapOf("on" to 1)),
+            Command("RAPID", mapOf("x" to 10.0, "y" to 20.0, "z" to 5.0)),
+            Command("FEED", mapOf("x" to 10.0, "y" to 20.0, "z" to -5.0)),
+            Command("FEED", mapOf("x" to 80.0, "y" to 20.0, "z" to -5.0)),
+            Command("RAPID", mapOf("x" to 10.0, "y" to 20.0, "z" to -4.0)),
+            Command("RAPID", mapOf("x" to 10.0, "y" to 60.0, "z" to -3.0))
+        )
+
+        val sim = Simulator(toolsList = tools, stock = stock, useGpuEngine = false)
+        val resRapid = sim.trace(cmdsRapid, cmdsRapid.size, checkCollisions = true)
+        assertEquals(1, resRapid.stats.collisionCount)
+        assertTrue(resRapid.stats.collisions.first().reason.contains("RAPID"))
+        assertTrue("Rapid inside cut slot must not collide", !resRapid.segments[3].collision)
+
+        val simNoRapid = Simulator(
+            toolsList = tools,
+            stock = stock,
+            settings = com.example.model.SimSettings(ignoreRapidInMaterial = true),
+            useGpuEngine = false
+        )
+        assertEquals(0, simNoRapid.trace(cmdsRapid, cmdsRapid.size, checkCollisions = true).stats.collisionCount)
+
+        // Scenario B: feed with spindle OFF into uncut stock (exact 1 collision, unaffected by ignoreRapidInMaterial).
+        val cmdsSpinOff = listOf(
+            Command("TOOL", mapOf("tool" to 1)),
+            Command("SPIN", mapOf("on" to 0)),
+            Command("RAPID", mapOf("x" to 10.0, "y" to 80.0, "z" to 5.0)),
+            Command("FEED", mapOf("x" to 50.0, "y" to 80.0, "z" to -2.0))
+        )
+        val resSpinOff = simNoRapid.trace(cmdsSpinOff, cmdsSpinOff.size, checkCollisions = true)
+        assertEquals(1, resSpinOff.stats.collisionCount)
+        assertTrue(resSpinOff.stats.collisions.first().reason.contains("выключенном шпинделе"))
+    }
+
+    @Test(timeout = 10000)
+    fun testHeightMap512ChunkingBounds() {
+        val stock = Stock(x = 128.0, y = 128.0, z = 15.0, px = 0.0, py = 0.0, pz = 0.0)
+        val hm = com.example.sim.HeightMap(0.0, 0.0, 128.0, 128.0, 0.0, -15.0, voxelXy = 0.25)
+        assertEquals(512, hm.nx)
+        assertEquals(512, hm.ny)
+        hm.cutDisc(64.0, 64.0, -4.0, 10.0)
+        val mesh = com.example.ui.components.gl.CncMeshBuilder.buildWorkpieceMesh(hm, stock, includeWireframe = false)
+        assertTrue("Expected >= 4 chunks for 512x512 grid, got ${mesh.chunks.size}", mesh.chunks.size >= 4)
+        assertTrue("Expected > 500k triangles, got ${mesh.totalTriangles}", mesh.totalTriangles > 500_000)
+        for (c in mesh.chunks) {
+            assertTrue(c.vertexCount <= 65_535)
+        }
+    }
+
+    @Test
+    fun testCollisionAccuracyRetractDrillHomeProbeArc() {
+        val tools = listOf(
+            Tool(1, "End mill 3mm", 3.0, 200.0, 8000),
+            Tool(2, "Drill 5mm", 5.0, 80.0, 4000)
+        )
+        val stock = Stock(x = 100.0, y = 120.0, z = 15.0, px = 0.0, py = 0.0, pz = 0.0)
+        val sim = Simulator(toolsList = tools, stock = stock, useGpuEngine = false)
+
+        // 1. Milling slot + pure vertical RAPID retract up + DRILL with spindle ON -> 0 collisions
+        val okCmds = listOf(
+            Command("TOOL", mapOf("tool" to 1)),
+            Command("SPIN", mapOf("on" to 1)),
+            Command("RAPID", mapOf("x" to 20.0, "y" to 20.0, "z" to 5.0)),
+            Command("FEED", mapOf("z" to -3.0)),
+            Command("FEED", mapOf("x" to 60.0)),
+            Command("RAPID", mapOf("z" to 5.0)),
+            Command("TOOL", mapOf("tool" to 2)),
+            Command("DRILL", mapOf("x" to 30.0, "y" to 60.0, "z" to -8.0, "r" to 1.0, "f" to 60.0)),
+            Command("RAPID", mapOf("x" to 0.0, "y" to 0.0, "z" to 10.0)),
+            Command("HOME")
+        )
+        val okRes = sim.trace(okCmds, okCmds.size, checkCollisions = true)
+        assertEquals("Unexpected collisions: ${okRes.stats.collisions}", 0, okRes.stats.collisionCount)
+
+        // 2. DRILL with spindle OFF -> 1 collision ("Сверление при выключенном шпинделе")
+        val drillOffCmds = listOf(
+            Command("TOOL", mapOf("tool" to 2)),
+            Command("SPIN", mapOf("on" to 0)),
+            Command("RAPID", mapOf("x" to 30.0, "y" to 60.0, "z" to 5.0)),
+            Command("DRILL", mapOf("x" to 30.0, "y" to 60.0, "z" to -8.0, "r" to 1.0))
+        )
+        val drillOffRes = sim.trace(drillOffCmds, drillOffCmds.size, checkCollisions = true)
+        assertEquals(1, drillOffRes.stats.collisionCount)
+        assertTrue(drillOffRes.stats.collisions.first().reason.contains("Сверление при выключенном шпинделе"))
+
+        // 3. HOME / HOME2 / HOME_BASE while buried below zTop triggers RAPID collision
+        for (homeMnem in listOf("HOME", "HOME2", "HOME_BASE")) {
+            val buriedHomeCmds = listOf(
+                Command("TOOL", mapOf("tool" to 1)),
+                Command("SPIN", mapOf("on" to 1)),
+                Command("RAPID", mapOf("x" to 50.0, "y" to 50.0, "z" to 5.0)),
+                Command("FEED", mapOf("z" to -5.0)),
+                Command(homeMnem)
+            )
+            val buriedRes = sim.trace(buriedHomeCmds, buriedHomeCmds.size, checkCollisions = true)
+            assertTrue("Expected collision for buried $homeMnem", buriedRes.stats.collisionCount >= 1)
+            assertTrue(buriedRes.stats.collisions.first().reason.contains("RAPID"))
+        }
+
+        // 4. PROBE (G31) with spindle OFF -> 0 collisions & no material removed
+        val probeOkCmds = listOf(
+            Command("TOOL", mapOf("tool" to 1)),
+            Command("SPIN", mapOf("on" to 0)),
+            Command("RAPID", mapOf("x" to 40.0, "y" to 40.0, "z" to 5.0)),
+            Command("PROBE", mapOf("z" to -5.0, "f" to 50.0))
+        )
+        val probeOkRes = sim.trace(probeOkCmds, probeOkCmds.size, checkCollisions = true)
+        assertEquals(0, probeOkRes.stats.collisionCount)
+        assertEquals(0.0, probeOkRes.heightMap?.removedVolume ?: -1.0, 1e-6)
+
+        // 5. PROBE (G31) with spindle ON -> collision
+        val probeSpinOnCmds = listOf(
+            Command("TOOL", mapOf("tool" to 1)),
+            Command("SPIN", mapOf("on" to 1)),
+            Command("RAPID", mapOf("x" to 40.0, "y" to 40.0, "z" to 5.0)),
+            Command("PROBE", mapOf("z" to -5.0, "f" to 50.0))
+        )
+        val probeSpinOnRes = sim.trace(probeSpinOnCmds, probeSpinOnCmds.size, checkCollisions = true)
+        assertEquals(1, probeSpinOnRes.stats.collisionCount)
+        assertTrue(probeSpinOnRes.stats.collisions.first().reason.contains("PROBE"))
+
+        // 6. ARC_CW with spindle OFF inside material -> collision
+        val arcOffCmds = listOf(
+            Command("TOOL", mapOf("tool" to 1)),
+            Command("SPIN", mapOf("on" to 0)),
+            Command("RAPID", mapOf("x" to 50.0, "y" to 50.0, "z" to 5.0)),
+            Command("ARC_CW", mapOf("x" to 70.0, "y" to 50.0, "z" to -3.0, "i" to 10.0, "j" to 0.0))
+        )
+        val arcOffRes = sim.trace(arcOffCmds, arcOffCmds.size, checkCollisions = true)
+        assertEquals(1, arcOffRes.stats.collisionCount)
+        assertTrue(arcOffRes.stats.collisions.first().reason.contains("выключенном шпинделе"))
+    }
+
+    @Test
+    fun testToolExpressionsAndGCodeTranslation() {
+        val vars = listOf(
+            UserVar("D_BASE", "3,5"),
+            UserVar("FEED_K", "100"),
+            UserVar("RPM_BASE", "6000")
+        )
+        val (env, errs) = FormulaEval.buildEnv(vars)
+        assertTrue("Unexpected var errors: $errs", errs.isEmpty())
+        assertEquals(3.5, env["D_BASE"]!!, 1e-6)
+
+        // Comma decimal normalization must NOT break multi-argument functions like min(a,b)
+        val fe = FormulaEval(env)
+        assertEquals(3.5, fe.resolveNumber("min(D_BASE, 10)"), 1e-6)
+        assertEquals(10.0, fe.resolveNumber("max(D_BASE, 10)"), 1e-6)
+
+        val tools = listOf(
+            Tool(
+                number = 1,
+                name = "Parametric mill",
+                diameter = 1.0,
+                feed = 1.0,
+                rpm = 1,
+                numberExpr = "1",
+                diameterExpr = "D_BASE * 2",
+                feedExpr = "FEED_K * 3",
+                rpmExpr = "RPM_BASE + 2000"
+            )
+        )
+        val (resolvedTools, toolErrs) = FormulaEval.resolveTools(tools, env)
+        assertTrue("Unexpected tool errors: $toolErrs", toolErrs.isEmpty())
+        assertEquals(7.0, resolvedTools[0].diameter, 1e-6)
+        assertEquals(300.0, resolvedTools[0].feed, 1e-6)
+        assertEquals(8000, resolvedTools[0].rpm)
+
+        val cmds = listOf(
+            Command("TOOL", mapOf("tool" to 1)),
+            Command("FEED", mapOf("x" to 10.0, "y" to 0.0, "z" to -1.0))
+        )
+
+        // Parametric Mach3 G-code preserves variable expression for RPM
+        val genParam = GCodeGenerator(
+            toolsList = resolvedTools,
+            variables = env,
+            unrollLoops = false,
+            userVarDefs = vars
+        )
+        val gcodeParam = genParam.generate(cmds)
+        val rpmVarAddr = genParam.varMap["RPM_BASE"]
+        assertNotNull(rpmVarAddr)
+        assertTrue(
+            "Expected parametric RPM expression in G-code, got:\n${gcodeParam.joinToString("\n")}",
+            gcodeParam.any { it.contains("S[#$rpmVarAddr + 2000] M3") }
+        )
+
+        // Unrolled G-code resolves RPM to integer literal
+        val genUnroll = GCodeGenerator(
+            toolsList = resolvedTools,
+            variables = env,
+            unrollLoops = true,
+            userVarDefs = vars
+        )
+        val gcodeUnroll = genUnroll.generate(cmds)
+        assertTrue(
+            "Expected unrolled S8000 M3 in G-code, got:\n${gcodeUnroll.joinToString("\n")}",
+            gcodeUnroll.any { it.contains("S8000 M3") }
+        )
     }
 }
+

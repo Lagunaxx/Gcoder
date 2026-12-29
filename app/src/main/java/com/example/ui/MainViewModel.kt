@@ -98,11 +98,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var lastGlineToCmd: Map<Int, Int> = emptyMap()
     private var lastCmdToGLines: Map<Int, List<Int>> = emptyMap()
     private var fullHeightMap: com.example.sim.HeightMap? = null
+    private var incrementalHeightMap: com.example.sim.HeightMap? = null
+    private var publishHmA: com.example.sim.HeightMap? = null
+    private var publishHmB: com.example.sim.HeightMap? = null
+    private var publishUseA: Boolean = true
+    private var lastPublishedHmVersion: Long = -1L
+    private var incrementalStep: Int = -1
+    private var incrementalSegsRef: List<Segment>? = null
+    private var incrementalStock: Stock? = null
+    private var incrementalVoxelXy: Double = -1.0
+    private var pendingPlaybackStep: Int? = null
     private var playbackJob: Job? = null
     private var simulationJob: Job? = null
+    private var stepSimJob: Job? = null
+
+    private val functionsIoLock = Any()
+    private val functionsLibraryFile: File
+        get() = File(getApplication<Application>().filesDir, "functions_library.json")
 
     init {
+        loadPersistedFunctionsLibrary()
         loadDemoProject()
+    }
+
+    private fun loadPersistedFunctionsLibrary() {
+        val loaded = FunctionIo.loadLibraryFromFile(functionsLibraryFile)
+        if (loaded != null) {
+            functions.value = loaded
+        }
+    }
+
+    private fun persistFunctionsLibrary(list: List<FunctionDef>) {
+        val snapshot = list.toList()
+        val targetFile = functionsLibraryFile
+        viewModelScope.launch(Dispatchers.IO) {
+            synchronized(functionsIoLock) {
+                FunctionIo.saveLibraryToFile(targetFile, snapshot)
+            }
+        }
     }
 
     /**
@@ -115,15 +148,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         evaluatedVars.value = env
 
         val curCommands = commands.value
-        val curTools = tools.value
+        val (resolvedTools, toolErrors) = FormulaEval.resolveTools(tools.value, env)
+        if (resolvedTools != tools.value) {
+            tools.value = resolvedTools
+        }
         val curSettings = settings.value
 
         val warnings = mutableListOf<String>()
         warnings.addAll(varErrors)
+        warnings.addAll(toolErrors)
 
         val generated: List<String> = try {
             val gen = GCodeGenerator(
-                toolsList = curTools,
+                toolsList = resolvedTools,
                 variables = env,
                 unrollLoops = curSettings.unrollLoops,
                 functionsList = functions.value,
@@ -171,6 +208,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (lines.isEmpty()) {
                 simulationSegments.value = emptyList()
                 fullHeightMap = null
+                resetIncrementalHeightMap()
                 heightMap.value = null
                 collisionIndices.value = emptySet()
                 simulationStats.value = SimulationStats()
@@ -199,6 +237,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     .filter { it >= 0 }
                     .toSet()
                 fullHeightMap = result.heightMap
+                resetIncrementalHeightMap()
                 heightMap.value = result.heightMap
 
                 val mergedWarnings = (extraWarnings ?: translationWarnings.value).toMutableList()
@@ -213,6 +252,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 simulationSegments.value = emptyList()
                 fullHeightMap = null
+                resetIncrementalHeightMap()
                 heightMap.value = null
                 translationWarnings.value = translationWarnings.value + "Ошибка 3D-симуляции G-кода: ${e.message}"
             }
@@ -244,6 +284,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun refreshEvaluatedVarsPreview() {
         val (env, _) = FormulaEval.buildEnv(variables.value)
         evaluatedVars.value = env
+        val (resolvedTools, _) = FormulaEval.resolveTools(tools.value, env)
+        if (resolvedTools != tools.value) {
+            tools.value = resolvedTools
+        }
     }
 
     fun selectCommand(index: Int) {
@@ -403,42 +447,127 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         heightMap.value = fullHeightMap
     }
 
+    private fun resetIncrementalHeightMap() {
+        pendingPlaybackStep = null
+        stepSimJob?.cancel()
+        stepSimJob = null
+        incrementalHeightMap = null
+        publishHmA = null
+        publishHmB = null
+        lastPublishedHmVersion = -1L
+        incrementalStep = -1
+        incrementalSegsRef = null
+        incrementalStock = null
+        incrementalVoxelXy = -1.0
+    }
+
     private fun updateHeightMapForStep(step: Int) {
-        val st = stock.value
         val segs = simulationSegments.value
-        if (segs.isEmpty() || fullHeightMap == null) {
-            heightMap.value = fullHeightMap
+        val fullHm = fullHeightMap
+        if (segs.isEmpty() || fullHm == null || step >= segs.size - 1) {
+            pendingPlaybackStep = null
+            stepSimJob?.cancel()
+            stepSimJob = null
+            lastPublishedHmVersion = fullHm?.version ?: -1L
+            heightMap.value = fullHm
             return
         }
-        if (step >= segs.size - 1) {
-            heightMap.value = fullHeightMap
-            return
-        }
-        val b = st.bounds()
-        val hm = com.example.sim.HeightMap(
-            b[0], b[1], b[2], b[3], b[4], b[5],
-            voxelXy = settings.value.voxelXy,
-            voxelZ = settings.value.voxelZ
-        )
-        for (i in 0..step.coerceIn(0, segs.size - 1)) {
-            val s = segs[i]
-            if (s.spindleOn && !s.collision) {
-                val radius = s.toolD / 2.0
-                if (s.drill) {
-                    hm.cutDrill(s.x1, s.y1, s.z0, s.z1, radius)
-                } else if (s.arc) {
-                    hm.cutArc(
-                        s.cx, s.cy, kotlin.math.hypot(s.x0 - s.cx, s.y0 - s.cy),
-                        kotlin.math.atan2(s.y0 - s.cy, s.x0 - s.cx),
-                        kotlin.math.atan2(s.y1 - s.cy, s.x1 - s.cx),
-                        s.z0, s.z1, radius, s.cw
-                    )
-                } else if (!s.rapid) {
-                    hm.cutLine(s.x0, s.y0, s.z0, s.x1, s.y1, s.z1, radius)
+        val targetStep = step.coerceIn(0, segs.size - 1)
+        pendingPlaybackStep = targetStep
+        // Never cancel an in-flight frame during playback — conflate and let the worker catch up!
+        if (stepSimJob?.isActive == true) return
+
+        stepSimJob = viewModelScope.launch {
+            while (true) {
+                val desiredStep = pendingPlaybackStep ?: break
+                pendingPlaybackStep = null
+
+                val st = stock.value
+                val curSegs = simulationSegments.value
+                val curFullHm = fullHeightMap
+                if (curSegs.isEmpty() || curFullHm == null || desiredStep >= curSegs.size - 1) {
+                    lastPublishedHmVersion = curFullHm?.version ?: -1L
+                    heightMap.value = curFullHm
+                    continue
+                }
+                val curSettings = settings.value
+                val minToolD = tools.value.filter { it.diameter > 0 }.minOfOrNull { it.diameter } ?: 3.0
+                val curVoxelXy = if (curSettings.autoVoxelXy) {
+                    kotlin.math.max(minToolD / 3.0, 0.05)
+                } else {
+                    kotlin.math.max(curSettings.voxelXy, 0.05)
+                }
+                val curVoxelZ = kotlin.math.max(curSettings.voxelZ, 0.2)
+                val clampedTarget = desiredStep.coerceIn(0, curSegs.size - 1)
+
+                val resultPair = withContext(Dispatchers.Default) {
+                    val canAdvance = incrementalHeightMap != null &&
+                        incrementalSegsRef === curSegs &&
+                        incrementalStock == st &&
+                        incrementalVoxelXy == curVoxelXy &&
+                        clampedTarget >= incrementalStep
+
+                    val startIdx: Int
+                    val workHm: com.example.sim.HeightMap
+                    if (canAdvance) {
+                        workHm = incrementalHeightMap!!
+                        startIdx = incrementalStep + 1
+                    } else {
+                        val b = st.bounds()
+                        workHm = com.example.sim.HeightMap(
+                            b[0], b[1], b[2], b[3], b[4], b[5],
+                            voxelXy = curVoxelXy,
+                            voxelZ = curVoxelZ
+                        )
+                        startIdx = 0
+                    }
+
+                    for (i in startIdx..clampedTarget) {
+                        val s = curSegs[i]
+                        if (s.spindleOn && !s.collision && !s.probe) {
+                            val radius = s.toolD / 2.0
+                            if (s.drill) {
+                                workHm.cutDrill(s.x1, s.y1, s.z0, s.z1, radius)
+                            } else if (s.arc) {
+                                val r = kotlin.math.hypot(s.x0 - s.cx, s.y0 - s.cy)
+                                val a0 = kotlin.math.atan2(s.y0 - s.cy, s.x0 - s.cx)
+                                var a1 = kotlin.math.atan2(s.y1 - s.cy, s.x1 - s.cx)
+                                if (kotlin.math.abs(a1 - a0) < 1e-7) {
+                                    a1 = a0 + if (!s.cw) 2 * Math.PI else -2 * Math.PI
+                                }
+                                workHm.cutArc(s.cx, s.cy, r, a0, a1, s.z0, s.z1, radius, s.cw)
+                            } else if (!s.rapid) {
+                                workHm.cutLine(s.x0, s.y0, s.z0, s.x1, s.y1, s.z1, radius)
+                            }
+                        }
+                    }
+
+                    val changed = !canAdvance || workHm.version != lastPublishedHmVersion
+                    val snapshot: com.example.sim.HeightMap? = if (changed) {
+                        val buf = if (publishUseA) {
+                            workHm.copyInto(publishHmA).also { publishHmA = it }
+                        } else {
+                            workHm.copyInto(publishHmB).also { publishHmB = it }
+                        }
+                        publishUseA = !publishUseA
+                        buf
+                    } else {
+                        null
+                    }
+                    Pair(workHm, snapshot)
+                }
+
+                incrementalHeightMap = resultPair.first
+                incrementalStep = clampedTarget
+                incrementalSegsRef = curSegs
+                incrementalStock = st
+                incrementalVoxelXy = curVoxelXy
+                resultPair.second?.let { published ->
+                    lastPublishedHmVersion = published.version
+                    heightMap.value = published
                 }
             }
         }
-        heightMap.value = hm
     }
 
     fun updateShadingMode(mode: ShadingMode) {
@@ -473,8 +602,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         markPseudocodeDirty()
     }
 
-    fun editTool(tool: Tool) {
-        tools.value = tools.value.map { if (it.number == tool.number) tool else it }
+    fun editTool(tool: Tool, previousNumber: Int = tool.number) {
+        tools.value = tools.value.map { if (it.number == previousNumber) tool else it }
         markPseudocodeDirty()
     }
 
@@ -492,8 +621,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         markPseudocodeDirty()
     }
 
-    fun editVariable(v: UserVar) {
-        variables.value = variables.value.map { if (it.name == v.name) v else it }
+    fun editVariable(v: UserVar, previousName: String = v.name) {
+        variables.value = variables.value.map { if (it.name == previousName) v else it }
         refreshEvaluatedVarsPreview()
         markPseudocodeDirty()
     }
@@ -559,6 +688,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (existingNewIdx >= 0) current[existingNewIdx] = normalized else current.add(normalized)
         }
         functions.value = current
+        persistFunctionsLibrary(current)
         // Update editingFunctionName if we renamed the currently loaded function
         if (editingFunctionName.value != null && editingFunctionName.value == matchKey) {
             editingFunctionName.value = cleanName
@@ -567,7 +697,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteFunction(name: String) {
-        functions.value = functions.value.filterNot { it.name == name }
+        val updated = functions.value.filterNot { it.name == name }
+        functions.value = updated
+        persistFunctionsLibrary(updated)
         if (editingFunctionName.value == name) {
             closeFunctionEditor(restoreMain = true)
         }
@@ -735,6 +867,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 put("color", t.color)
                 put("lengthOffset", t.lengthOffset)
                 put("radiusOffset", t.radiusOffset)
+                if (t.numberExpr.isNotBlank()) put("numberExpr", t.numberExpr)
+                if (t.diameterExpr.isNotBlank()) put("diameterExpr", t.diameterExpr)
+                if (t.feedExpr.isNotBlank()) put("feedExpr", t.feedExpr)
+                if (t.rpmExpr.isNotBlank()) put("rpmExpr", t.rpmExpr)
             })
         }
         root.put("tools", toolsArr)
@@ -811,7 +947,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             rpm = o.getInt("rpm"),
                             color = o.optString("color", "#38BDF8"),
                             lengthOffset = o.optDouble("lengthOffset", 0.0),
-                            radiusOffset = o.optDouble("radiusOffset", 0.0)
+                            radiusOffset = o.optDouble("radiusOffset", 0.0),
+                            numberExpr = o.optString("numberExpr", ""),
+                            diameterExpr = o.optString("diameterExpr", ""),
+                            feedExpr = o.optString("feedExpr", ""),
+                            rpmExpr = o.optString("rpmExpr", "")
                         )
                     )
                 }
@@ -890,7 +1030,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             commands.value = newCmds
             if (newPreamble.isNotEmpty()) preamble.value = newPreamble
             if (newPostamble.isNotEmpty()) postamble.value = newPostamble
-            if (newFunctions.isNotEmpty()) functions.value = newFunctions
+            if (newFunctions.isNotEmpty()) {
+                val merged = functions.value.toMutableList()
+                for (fn in newFunctions) {
+                    val idx = merged.indexOfFirst { it.name == fn.name }
+                    if (idx >= 0) merged[idx] = fn else merged.add(fn)
+                }
+                functions.value = merged
+                persistFunctionsLibrary(merged)
+            }
             selectedCommandIndex.value = maxOf(0, newCmds.size - 1)
             currentStepIndex.value = 0
             clearRangeSelection()
@@ -1028,6 +1176,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (idx >= 0) merged[idx] = fn else merged.add(fn)
             }
             functions.value = merged
+            persistFunctionsLibrary(merged)
             markPseudocodeDirty()
             Pair(getUriDisplayName(uri, "function.json"), imported)
         }

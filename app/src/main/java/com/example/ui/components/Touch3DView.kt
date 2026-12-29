@@ -1,9 +1,10 @@
 package com.example.ui.components
 
+import android.opengl.GLSurfaceView
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -13,11 +14,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.*
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
@@ -25,11 +24,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.example.model.Bounds3D
 import com.example.model.Segment
 import com.example.model.ShadingMode
 import com.example.model.Stock
 import com.example.sim.HeightMap
+import com.example.ui.components.gl.CncGLRenderer
+import com.example.ui.components.gl.CncMeshBuilder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.*
 
 class Camera3DState {
@@ -73,6 +79,11 @@ fun rememberCamera3DState(): Camera3DState {
     return remember { Camera3DState() }
 }
 
+/**
+ * Hardware-accelerated OpenGL ES 2.0 3D CNC viewport.
+ * Keeps camera interaction, mesh building, and heightmap updates strictly non-blocking so even
+ * high-density 150x150mm @ 0.5mm (300x300 = ~180k triangles) renders smoothly at 60 FPS.
+ */
 @Composable
 fun Touch3DView(
     segments: List<Segment>,
@@ -92,204 +103,319 @@ fun Touch3DView(
     onChangeTransparency: (Float) -> Unit = {},
     onChangeGridSize: (Double) -> Unit = {},
     onOpenGridDialog: (() -> Unit)? = null,
+    usedGpu: Boolean = false,
+    computeTimeMs: Long = 0L,
     modifier: Modifier = Modifier
 ) {
     val textMeasurer = rememberTextMeasurer()
     var showQuickSettings by remember { mutableStateOf(false) }
     var showInternalGridDialog by remember { mutableStateOf(false) }
+    var isBuildingMesh by remember { mutableStateOf(false) }
 
-    // Reusable single Path instance to prevent Skia native memory leaks during 60fps rotation
-    val reusablePath = remember { Path() }
+    val renderer = remember { CncGLRenderer() }
+    var glSurfaceView by remember { mutableStateOf<GLSurfaceView?>(null) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    // Properly tie GLSurfaceView lifecycle to host Activity/Fragment lifecycle
+    DisposableEffect(lifecycleOwner, glSurfaceView) {
+        val view = glSurfaceView
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> view?.onResume()
+                Lifecycle.Event.ON_PAUSE -> view?.onPause()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            view?.onPause()
+        }
+    }
+
+    // Compute scene bounds matching stock or toolpath extents
+    val effectiveBounds = remember(stock, bounds) {
+        if (stock != null && stock.visible) {
+            Bounds3D(
+                minX = min(stock.px, bounds.minX),
+                maxX = max(stock.px + stock.x, bounds.maxX),
+                minY = min(stock.py, bounds.minY),
+                maxY = max(stock.py + stock.y, bounds.maxY),
+                minZ = min(stock.pz - stock.z, bounds.minZ),
+                maxZ = max(stock.pz, bounds.maxZ)
+            )
+        } else {
+            bounds
+        }
+    }
+
+    // Push lightweight camera & display uniforms straight to renderer synchronously
+    val activeLimit = if (segments.isNotEmpty() && currentStepIndex in segments.indices) {
+        currentStepIndex
+    } else {
+        (segments.size - 1).coerceAtLeast(0)
+    }
+    val activeSeg = segments.getOrNull(activeLimit)
+
+    val latestState by rememberUpdatedState(
+        Triple(effectiveBounds, activeLimit, activeSeg)
+    )
+    val latestShowToolpath by rememberUpdatedState(showToolpath)
+    val latestShowMaterial by rememberUpdatedState(showMaterial)
+    val latestShadingMode by rememberUpdatedState(shadingMode)
+    val latestTransparency by rememberUpdatedState(transparency)
+
+    fun syncRendererAndRender(view: GLSurfaceView? = glSurfaceView) {
+        val (curBounds, curLimit, curSeg) = latestState
+        val curShowToolpath = latestShowToolpath
+        renderer.azimuth = cameraState.azimuth
+        renderer.elevation = cameraState.elevation
+        renderer.zoom = cameraState.zoom
+        renderer.panX = cameraState.panX
+        renderer.panY = cameraState.panY
+        renderer.showToolpath = curShowToolpath
+        renderer.showMaterial = latestShowMaterial
+        renderer.shadingMode = latestShadingMode
+        renderer.transparency = latestTransparency
+        renderer.activeStepIndex = curLimit
+        renderer.sceneBounds = curBounds
+        if (curSeg != null && curShowToolpath) {
+            renderer.hasCutter = true
+            renderer.cutterX = curSeg.x1.toFloat()
+            renderer.cutterY = curSeg.y1.toFloat()
+            renderer.cutterZ = curSeg.z1.toFloat()
+            renderer.cutterRadius = (curSeg.toolD * 0.5).toFloat().coerceAtLeast(0.4f)
+            renderer.cutterHeight = 12f
+        } else {
+            renderer.hasCutter = false
+        }
+        view?.requestRender()
+    }
+
+    SideEffect {
+        syncRendererAndRender()
+    }
+
+    // Observe camera changes from any source (gestures, buttons, presets) and redraw immediately
+    LaunchedEffect(cameraState, glSurfaceView) {
+        snapshotFlow {
+            listOf(
+                cameraState.azimuth,
+                cameraState.elevation,
+                cameraState.zoom,
+                cameraState.panX,
+                cameraState.panY
+            )
+        }.collect {
+            syncRendererAndRender()
+        }
+    }
+
+    // Observe playback step and display setting changes and redraw immediately
+    LaunchedEffect(activeLimit, activeSeg, effectiveBounds, showToolpath, showMaterial, shadingMode, transparency, glSurfaceView) {
+        syncRendererAndRender()
+    }
+
+    // Rebuild environment lines (grid, axes, stock outline) on background thread when bounds/stock change
+    LaunchedEffect(stock, effectiveBounds) {
+        val env = withContext(Dispatchers.Default) {
+            val minX = (stock?.px ?: effectiveBounds.minX).toFloat()
+            val maxX = ((stock?.px?.plus(stock.x)) ?: effectiveBounds.maxX).toFloat()
+            val minY = (stock?.py ?: effectiveBounds.minY).toFloat()
+            val maxY = ((stock?.py?.plus(stock.y)) ?: effectiveBounds.maxY).toFloat()
+            val minZ = ((stock?.pz?.minus(stock.z)) ?: effectiveBounds.minZ).toFloat()
+            val maxDim = maxOf(
+                abs(maxX - minX),
+                abs(maxY - minY),
+                20f
+            )
+            val grid = CncMeshBuilder.buildGridMesh(minX, maxX, minY, maxY, minZ)
+            val outline = if (stock != null && stock.visible) CncMeshBuilder.buildStockOutlineMesh(stock) else null
+            val axes = CncMeshBuilder.buildAxesMesh((maxDim * 0.25f).coerceAtLeast(15f))
+            Triple(grid, outline, axes)
+        }
+        renderer.submitEnvironment(env.first, env.second, env.third)
+        syncRendererAndRender()
+    }
+
+    // Rebuild GPU toolpath line buffer only when segments list changes (scrubbing is instant!)
+    LaunchedEffect(segments) {
+        val tpMesh = withContext(Dispatchers.Default) {
+            if (segments.isEmpty()) null else CncMeshBuilder.buildToolpathMesh(segments)
+        }
+        renderer.submitToolpath(tpMesh)
+        syncRendererAndRender()
+    }
+
+    // Conflated non-cancelling mesh builder: rapid playback updates NEVER starve mesh uploads!
+    val needWireframe = (shadingMode == ShadingMode.WIREFRAME)
+    val latestHeightMap by rememberUpdatedState(heightMap)
+    val latestStock by rememberUpdatedState(stock)
+    val latestNeedWireframe by rememberUpdatedState(needWireframe)
+    val hmVersion = heightMap?.version ?: -1L
+    val latestHmVersion by rememberUpdatedState(hmVersion)
+
+    var lastBuiltKey by remember { mutableStateOf<Triple<Long, Stock?, Boolean>?>(null) }
+    var lastBuiltHmRef by remember { mutableStateOf<HeightMap?>(null) }
+    val meshChannel = remember { kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED) }
+    LaunchedEffect(heightMap, hmVersion, stock, needWireframe) {
+        meshChannel.trySend(Unit)
+    }
+    LaunchedEffect(meshChannel) {
+        for (ignored in meshChannel) {
+            val hm = latestHeightMap
+            val ver = latestHmVersion
+            val st = latestStock
+            val wire = latestNeedWireframe
+            val key = Triple(ver, st, wire)
+            if (hm === lastBuiltHmRef && key == lastBuiltKey) continue
+            lastBuiltHmRef = hm
+            lastBuiltKey = key
+            if (hm == null || st == null || !st.visible) {
+                renderer.submitWorkpiece(null)
+                syncRendererAndRender()
+                continue
+            }
+            isBuildingMesh = true
+            try {
+                val mesh = withContext(Dispatchers.Default) {
+                    CncMeshBuilder.buildWorkpieceMesh(
+                        hm = hm,
+                        stock = st,
+                        includeWireframe = wire
+                    )
+                }
+                renderer.submitWorkpiece(mesh)
+                syncRendererAndRender()
+            } finally {
+                isBuildingMesh = false
+            }
+        }
+    }
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(Color(0xFF0F172A))
             .pointerInput(Unit) {
-                detectTransformGestures { _, pan, gestureZoom, _ ->
-                    // Guard against non-finite float values on quick lift/fling
-                    if (gestureZoom.isFinite() && gestureZoom > 0f) {
-                        cameraState.zoom = (cameraState.zoom * gestureZoom).coerceIn(0.2f, 8.0f)
-                    }
-
-                    if (pan.x.isFinite() && pan.y.isFinite()) {
-                        if (abs(gestureZoom - 1f) < 0.05f) {
-                            var newAz = (cameraState.azimuth + pan.x * 0.5f) % 360f
-                            if (newAz < -180f) newAz += 360f
-                            if (newAz > 180f) newAz -= 360f
-                            cameraState.azimuth = newAz
-                            cameraState.elevation = (cameraState.elevation - pan.y * 0.4f).coerceIn(-89.5f, 89.5f)
+                awaitPointerEventScope {
+                    var prevCentroid: Offset? = null
+                    var prevSpread: Float? = null
+                    var prevCount = 0
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val pressed = event.changes.filter { it.pressed }
+                        val count = pressed.size
+                        if (count == 0) {
+                            prevCentroid = null
+                            prevSpread = null
+                            prevCount = 0
+                            continue
+                        }
+                        if (count == 1) {
+                            val p = pressed[0]
+                            if (prevCount == 1 && p.position != p.previousPosition) {
+                                val dx = p.position.x - p.previousPosition.x
+                                val dy = p.position.y - p.previousPosition.y
+                                var newAz = (cameraState.azimuth + dx * 0.5f) % 360f
+                                if (newAz < -180f) newAz += 360f
+                                if (newAz > 180f) newAz -= 360f
+                                cameraState.azimuth = newAz
+                                cameraState.elevation = (cameraState.elevation - dy * 0.4f).coerceIn(-89.9f, 89.9f)
+                                p.consume()
+                                syncRendererAndRender()
+                            }
+                            prevCentroid = p.position
+                            prevSpread = null
+                            prevCount = 1
                         } else {
-                            cameraState.panX = (cameraState.panX + pan.x).coerceIn(-2000f, 2000f)
-                            cameraState.panY = (cameraState.panY + pan.y).coerceIn(-2000f, 2000f)
+                            // 2+ fingers: simultaneous pinch-zoom and workpiece pan
+                            var cx = 0f
+                            var cy = 0f
+                            for (c in pressed) {
+                                cx += c.position.x
+                                cy += c.position.y
+                            }
+                            val centroid = Offset(cx / count, cy / count)
+                            var spreadSum = 0f
+                            for (c in pressed) {
+                                spreadSum += hypot(c.position.x - centroid.x, c.position.y - centroid.y)
+                            }
+                            val spread = spreadSum / count
+                            if (prevCount >= 2 && prevCentroid != null) {
+                                val panDx = centroid.x - prevCentroid.x
+                                val panDy = centroid.y - prevCentroid.y
+                                if (panDx.isFinite() && panDy.isFinite()) {
+                                    cameraState.panX = (cameraState.panX + panDx).coerceIn(-2500f, 2500f)
+                                    cameraState.panY = (cameraState.panY + panDy).coerceIn(-2500f, 2500f)
+                                }
+                                if (prevSpread != null && prevSpread > 5f && spread > 5f) {
+                                    val factor = spread / prevSpread
+                                    if (factor.isFinite() && factor > 0f) {
+                                        cameraState.zoom = (cameraState.zoom * factor).coerceIn(0.2f, 12.0f)
+                                    }
+                                }
+                                pressed.forEach { it.consume() }
+                                syncRendererAndRender()
+                            }
+                            prevCentroid = centroid
+                            prevSpread = spread
+                            prevCount = count
                         }
                     }
                 }
             }
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val w = size.width
-            val h = size.height
-            if (w <= 0 || h <= 0 || !w.isFinite() || !h.isFinite()) return@Canvas
-
-            try {
-                val cx = w / 2f + cameraState.panX
-                val cy = h / 2f + cameraState.panY
-
-                val minX = stock?.px ?: bounds.minX
-                val maxX = (stock?.px?.plus(stock.x)) ?: bounds.maxX
-                val minY = stock?.py ?: bounds.minY
-                val maxY = (stock?.py?.plus(stock.y)) ?: bounds.maxY
-                val minZ = (stock?.pz?.minus(stock.z)) ?: bounds.minZ
-                val maxZ = (stock?.pz) ?: bounds.maxZ
-
-                val sceneW = max(abs(maxX - minX), 20.0).toFloat()
-                val sceneH = max(abs(maxY - minY), 20.0).toFloat()
-                val sceneD = max(abs(maxZ - minZ), 10.0).toFloat()
-                val maxDim = maxOf(sceneW, sceneH, sceneD).coerceAtLeast(10f)
-
-                val safeZoom = if (cameraState.zoom.isFinite() && cameraState.zoom > 0f) cameraState.zoom else 1.0f
-                val baseScale = ((minOf(w, h) * 0.65f) / maxDim * safeZoom).coerceAtLeast(0.01f)
-                val targetX = ((minX + maxX) / 2.0).toFloat()
-                val targetY = ((minY + maxY) / 2.0).toFloat()
-                val targetZ = ((minZ + maxZ) / 2.0).toFloat()
-
-                val safeAz = if (cameraState.azimuth.isFinite()) cameraState.azimuth else -35f
-                val safeEl = if (cameraState.elevation.isFinite()) cameraState.elevation else 32f
-
-                val azRad = Math.toRadians(safeAz.toDouble())
-                val elRad = Math.toRadians(safeEl.toDouble())
-                val cosAz = cos(azRad).toFloat()
-                val sinAz = sin(azRad).toFloat()
-                val cosEl = cos(elRad).toFloat()
-                val sinEl = sin(elRad).toFloat()
-
-                // Robust projection with strict NaN/Infinity guards
-                fun project(x: Double, y: Double, z: Double): Offset {
-                    if (!x.isFinite() || !y.isFinite() || !z.isFinite()) return Offset.Zero
-                    val dx = (x.toFloat() - targetX) * baseScale
-                    val dy = (y.toFloat() - targetY) * baseScale
-                    val dz = (z.toFloat() - targetZ) * baseScale
-
-                    val rx = dx * cosAz - dy * sinAz
-                    val ry = dx * sinAz + dy * cosAz
-                    val rz = dz
-
-                    val screenX = rx
-                    val screenY = -ry * sinEl - rz * cosEl
-
-                    val resX = cx + screenX
-                    val resY = cy + screenY
-                    return if (resX.isFinite() && resY.isFinite()) Offset(resX, resY) else Offset.Zero
+        // Hardware-accelerated OpenGL ES 2.0 Surface
+        AndroidView(
+            factory = { context ->
+                GLSurfaceView(context).apply {
+                    setEGLContextClientVersion(2)
+                    preserveEGLContextOnPause = true
+                    setRenderer(renderer)
+                    renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
+                    glSurfaceView = this
                 }
+            },
+            update = { view ->
+                glSurfaceView = view
+                syncRendererAndRender(view)
+            },
+            modifier = Modifier.fillMaxSize()
+        )
 
-                // 1. Draw Background Grid plane
-                drawGridPlane(
-                    minX = minX.toFloat(), maxX = maxX.toFloat(),
-                    minY = minY.toFloat(), maxY = maxY.toFloat(),
-                    z = minZ.toFloat(),
-                    project = { x, y, z -> project(x.toDouble(), y.toDouble(), z.toDouble()) }
-                )
+        // Lightweight corner Orientation Triad with crisp X/Y/Z labels synced with GL camera
+        Canvas(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(10.dp)
+                .size(64.dp)
+        ) {
+            val origin = Offset(size.width * 0.5f, size.height * 0.5f)
+            val len = size.minDimension * 0.36f
+            val azRad = Math.toRadians(cameraState.azimuth.toDouble())
+            val tiltRad = Math.toRadians(-(90.0 - cameraState.elevation.toDouble()))
+            val cosAz = cos(azRad).toFloat(); val sinAz = sin(azRad).toFloat()
+            val cosTilt = cos(tiltRad).toFloat(); val sinTilt = sin(tiltRad).toFloat()
 
-                // 2. Draw Stock Box / Milled Material (HeightMap)
-                if (stock != null && stock.visible) {
-                    if (showMaterial && heightMap != null) {
-                        drawMilledHeightmap(
-                            hm = heightMap,
-                            stock = stock,
-                            shadingMode = shadingMode,
-                            transparency = transparency,
-                            reusablePath = reusablePath,
-                            project = { x, y, z -> project(x, y, z) }
-                        )
-                    } else {
-                        drawStockBox(
-                            stock = stock,
-                            gridSizeMm = gridSizeMm,
-                            transparency = transparency,
-                            shadingMode = shadingMode,
-                            reusablePath = reusablePath,
-                            project = { x, y, z -> project(x.toDouble(), y.toDouble(), z.toDouble()) }
-                        )
-                    }
-                }
-
-                // 3. Draw Toolpath Segments safely up to current step
-                if (showToolpath && segments.isNotEmpty()) {
-                    val safeSegs = segments.toList()
-                    val activeLimit = if (currentStepIndex in safeSegs.indices) currentStepIndex else safeSegs.size - 1
-
-                    for (i in 0..activeLimit.coerceAtMost(safeSegs.size - 1)) {
-                        val s = safeSegs[i]
-                        val p0 = project(s.x0, s.y0, s.z0)
-                        val p1 = project(s.x1, s.y1, s.z1)
-                        if (!p0.isValid() || !p1.isValid()) continue
-
-                        if (s.rapid) {
-                            drawLine(
-                                color = if (s.collision) Color(0xFFEF4444) else Color(0xFF38BDF8),
-                                start = p0,
-                                end = p1,
-                                strokeWidth = if (s.collision) 3.5f else 1.8f,
-                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
-                            )
-                        } else if (s.arc) {
-                            drawArcSegment(
-                                seg = s,
-                                project = { x, y, z -> project(x, y, z) }
-                            )
-                        } else {
-                            val color = parseHexColor(s.toolColor, Color(0xFF38BDF8))
-                            drawLine(
-                                color = if (s.collision) Color(0xFFEF4444) else color,
-                                start = p0,
-                                end = p1,
-                                strokeWidth = 3.5f,
-                                cap = StrokeCap.Round
-                            )
-                        }
-
-                        if (s.collision) {
-                            drawCircle(
-                                color = Color(0xFFEF4444),
-                                radius = 9f,
-                                center = p1,
-                                style = Stroke(width = 3f)
-                            )
-                        }
-                    }
-
-                    // Draw Tool Cutter at active step position
-                    val activeSeg = safeSegs.getOrNull(activeLimit)
-                    if (activeSeg != null) {
-                        drawToolCutter(
-                            x = activeSeg.x1,
-                            y = activeSeg.y1,
-                            z = activeSeg.z1,
-                            toolD = activeSeg.toolD,
-                            toolColor = parseHexColor(activeSeg.toolColor, Color(0xFFFBBF24)),
-                            baseScale = baseScale,
-                            project = { x, y, z -> project(x, y, z) }
-                        )
-                    }
-                }
-
-                // 4. Draw Origin Coordinate Axes (0,0,0)
-                drawAxes(
-                    project = { x, y, z -> project(x.toDouble(), y.toDouble(), z.toDouble()) },
-                    axisLen = (maxDim * 0.25f).coerceAtLeast(15f),
-                    textMeasurer = textMeasurer
-                )
-
-                // 5. Mini Triad
-                drawMiniTriad(
-                    azimuth = safeAz,
-                    elevation = safeEl,
-                    origin = Offset(36f, 36f)
-                )
-            } catch (_: Exception) {
-                // Safeguard against Skia rendering anomalies during sudden orientation/pinch shifts
+            fun projAxis(x: Float, y: Float, z: Float): Offset {
+                val rx = x * cosAz - y * sinAz
+                val ry = x * sinAz + y * cosAz
+                val rz = z
+                val sx = rx
+                val sy = ry * cosTilt - rz * sinTilt
+                return Offset(origin.x + sx * len, origin.y - sy * len)
             }
+
+            val px = projAxis(1f, 0f, 0f)
+            val py = projAxis(0f, 1f, 0f)
+            val pz = projAxis(0f, 0f, 1f)
+            drawLine(Color(0xFFEF4444), origin, px, strokeWidth = 3f)
+            drawLine(Color(0xFF22C55E), origin, py, strokeWidth = 3f)
+            drawLine(Color(0xFF3B82F6), origin, pz, strokeWidth = 3f)
+            drawText(textMeasurer, "X", px + Offset(2f, -7f), style = TextStyle(color = Color(0xFFEF4444), fontSize = 9.sp, fontWeight = FontWeight.Bold))
+            drawText(textMeasurer, "Y", py + Offset(2f, -7f), style = TextStyle(color = Color(0xFF22C55E), fontSize = 9.sp, fontWeight = FontWeight.Bold))
+            drawText(textMeasurer, "Z", pz + Offset(2f, -7f), style = TextStyle(color = Color(0xFF3B82F6), fontSize = 9.sp, fontWeight = FontWeight.Bold))
         }
 
         // Top Toolbar Overlay (Full Touch Control: Shading, Material, Grid, Transparency)
@@ -307,7 +433,6 @@ fun Touch3DView(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // Display toggles: Toolpath & Material (Milling)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         FilterChip(
                             selected = showToolpath,
@@ -340,7 +465,6 @@ fun Touch3DView(
                         )
                     }
 
-                    // Shading & Camera Presets
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(
                             onClick = { showQuickSettings = !showQuickSettings },
@@ -355,19 +479,28 @@ fun Touch3DView(
                         }
 
                         IconButton(
-                            onClick = { cameraState.setTop() },
+                            onClick = {
+                                cameraState.setTop()
+                                syncRendererAndRender()
+                            },
                             modifier = Modifier.size(34.dp)
                         ) {
                             Text("XY", color = Color(0xFF38BDF8), fontWeight = FontWeight.Bold, fontSize = 11.sp)
                         }
                         IconButton(
-                            onClick = { cameraState.setIsometric() },
+                            onClick = {
+                                cameraState.setIsometric()
+                                syncRendererAndRender()
+                            },
                             modifier = Modifier.size(34.dp)
                         ) {
                             Icon(Icons.Default.ViewInAr, contentDescription = "3D", tint = Color.White, modifier = Modifier.size(18.dp))
                         }
                         IconButton(
-                            onClick = { cameraState.reset() },
+                            onClick = {
+                                cameraState.reset()
+                                syncRendererAndRender()
+                            },
                             modifier = Modifier.size(34.dp)
                         ) {
                             Icon(Icons.Default.CenterFocusStrong, contentDescription = "Сброс", tint = Color.White, modifier = Modifier.size(18.dp))
@@ -375,13 +508,11 @@ fun Touch3DView(
                     }
                 }
 
-                // Expandable Shading, Grid Cell Size & Transparency Controls
                 if (showQuickSettings) {
                     Spacer(modifier = Modifier.height(6.dp))
                     HorizontalDivider(color = Color(0xFF334155), thickness = 1.dp)
                     Spacer(modifier = Modifier.height(6.dp))
 
-                    // Row 1: Shading Mode + Transparency
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -417,7 +548,6 @@ fun Touch3DView(
                             }
                         }
 
-                        // Transparency Slider
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("Прозр.: ${(transparency * 100).toInt()}%", color = Color(0xFFCBD5E1), fontSize = 10.sp)
                             Spacer(modifier = Modifier.width(2.dp))
@@ -436,7 +566,6 @@ fun Touch3DView(
 
                     Spacer(modifier = Modifier.height(6.dp))
 
-                    // Row 2: Grid Cell Size - Direct input (not fixed presets)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -448,7 +577,7 @@ fun Touch3DView(
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
                                 color = Color(0xFF1E293B),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF38BDF8)),
+                                border = BorderStroke(1.dp, Color(0xFF38BDF8)),
                                 modifier = Modifier.clickable {
                                     if (onOpenGridDialog != null) onOpenGridDialog() else showInternalGridDialog = true
                                 }
@@ -479,7 +608,6 @@ fun Touch3DView(
                             }
                         }
 
-                        // Stepper buttons [-0.1] [+0.1] and [Ввести] button for entering any value
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Box(
                                 contentAlignment = Alignment.Center,
@@ -524,8 +652,7 @@ fun Touch3DView(
             }
         }
 
-        // Coordinates HUD at bottom-left
-        val activeSeg = segments.getOrNull(if (currentStepIndex in segments.indices) currentStepIndex else segments.size - 1)
+        // Coordinates & Mesh HUD at bottom-left
         Surface(
             modifier = Modifier
                 .align(Alignment.BottomStart)
@@ -542,8 +669,18 @@ fun Touch3DView(
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold
                     )
+                    val meshTag = if (heightMap != null) {
+                        val trisK = ((heightMap.nx - 1) * (heightMap.ny - 1) * 2) / 1000
+                        val eng = if (usedGpu) "GPU" else "CPU"
+                        val timeTag = if (computeTimeMs > 0L) " • ${computeTimeMs}мс" else ""
+                        " • $eng ${heightMap.nx}×${heightMap.ny} (${trisK}к)$timeTag"
+                    } else ""
                     Text(
-                        text = "Фреза: D%.1f мм • %s".format(activeSeg.toolD, if (activeSeg.rapid) "G0 Ускоренный" else "G1 Подача"),
+                        text = "Фреза: D%.1f мм • %s%s".format(
+                            activeSeg.toolD,
+                            if (activeSeg.rapid) "G0" else "G1",
+                            if (isBuildingMesh) " • Расчёт..." else meshTag
+                        ),
                         color = if (activeSeg.rapid) Color(0xFF38BDF8) else Color(0xFF4ADE80),
                         fontSize = 10.sp
                     )
@@ -565,378 +702,5 @@ fun Touch3DView(
                 showInternalGridDialog = false
             }
         )
-    }
-}
-
-private fun Offset.isValid(): Boolean = x.isFinite() && y.isFinite()
-
-private fun DrawScope.drawGridPlane(
-    minX: Float, maxX: Float,
-    minY: Float, maxY: Float,
-    z: Float,
-    project: (Float, Float, Float) -> Offset
-) {
-    val step = max(10f, ceil((maxX - minX) / 10f / 5f) * 5f)
-    val gridColor = Color(0x2264748B)
-
-    var curX = floor(minX / step) * step
-    while (curX <= maxX) {
-        val p0 = project(curX, minY, z)
-        val p1 = project(curX, maxY, z)
-        if (p0.isValid() && p1.isValid()) {
-            drawLine(gridColor, p0, p1, strokeWidth = 1f)
-        }
-        curX += step
-    }
-
-    var curY = floor(minY / step) * step
-    while (curY <= maxY) {
-        val p0 = project(minX, curY, z)
-        val p1 = project(maxX, curY, z)
-        if (p0.isValid() && p1.isValid()) {
-            drawLine(gridColor, p0, p1, strokeWidth = 1f)
-        }
-        curY += step
-    }
-}
-
-private fun DrawScope.drawAxes(
-    project: (Float, Float, Float) -> Offset,
-    axisLen: Float,
-    textMeasurer: TextMeasurer
-) {
-    val o = project(0f, 0f, 0f)
-    val x = project(axisLen, 0f, 0f)
-    val y = project(0f, axisLen, 0f)
-    val z = project(0f, 0f, axisLen)
-
-    if (o.isValid() && x.isValid()) {
-        drawLine(Color(0xFFEF4444), o, x, strokeWidth = 3f)
-        drawText(textMeasurer, "X", x + Offset(4f, -8f), style = TextStyle(color = Color(0xFFEF4444), fontSize = 12.sp, fontWeight = FontWeight.Bold))
-    }
-
-    if (o.isValid() && y.isValid()) {
-        drawLine(Color(0xFF22C55E), o, y, strokeWidth = 3f)
-        drawText(textMeasurer, "Y", y + Offset(4f, -8f), style = TextStyle(color = Color(0xFF22C55E), fontSize = 12.sp, fontWeight = FontWeight.Bold))
-    }
-
-    if (o.isValid() && z.isValid()) {
-        drawLine(Color(0xFF3B82F6), o, z, strokeWidth = 3f)
-        drawText(textMeasurer, "Z", z + Offset(4f, -8f), style = TextStyle(color = Color(0xFF3B82F6), fontSize = 12.sp, fontWeight = FontWeight.Bold))
-    }
-}
-
-private fun DrawScope.drawStockBox(
-    stock: Stock,
-    gridSizeMm: Double,
-    transparency: Float,
-    shadingMode: ShadingMode,
-    reusablePath: Path,
-    project: (Float, Float, Float) -> Offset
-) {
-    val x0 = stock.px.toFloat()
-    val y0 = stock.py.toFloat()
-    val z0 = (stock.pz - stock.z).toFloat()
-    val x1 = (stock.px + stock.x).toFloat()
-    val y1 = (stock.py + stock.y).toFloat()
-    val z1 = stock.pz.toFloat()
-
-    val corners = arrayOf(
-        project(x0, y0, z0),
-        project(x1, y0, z0),
-        project(x1, y1, z0),
-        project(x0, y1, z0),
-        project(x0, y0, z1),
-        project(x1, y0, z1),
-        project(x1, y1, z1),
-        project(x0, y1, z1)
-    )
-
-    if (corners.all { it.isValid() }) {
-        if (shadingMode != ShadingMode.WIREFRAME) {
-            val alpha = if (shadingMode == ShadingMode.TRANSPARENT) transparency.coerceIn(0.15f, 0.85f) else 0.85f
-            val stockColor = parseHexColor(stock.color, Color(0xFF7080B0)).copy(alpha = alpha)
-
-            reusablePath.rewind()
-            reusablePath.moveTo(corners[4].x, corners[4].y)
-            reusablePath.lineTo(corners[5].x, corners[5].y)
-            reusablePath.lineTo(corners[6].x, corners[6].y)
-            reusablePath.lineTo(corners[7].x, corners[7].y)
-            reusablePath.close()
-            drawPath(reusablePath, color = stockColor)
-        }
-
-        // Draw workpiece top surface grid lines according to gridSizeMm
-        val gridLineColor = if (shadingMode == ShadingMode.WIREFRAME) Color(0xFF38BDF8) else Color(0x6694A3B8)
-        val step = gridSizeMm.toFloat().coerceAtLeast(0.1f)
-        var gx = x0
-        while (gx <= x1 + 1e-3f) {
-            val pA = project(gx, y0, z1)
-            val pB = project(gx, y1, z1)
-            if (pA.isValid() && pB.isValid()) {
-                drawLine(gridLineColor, pA, pB, strokeWidth = if (shadingMode == ShadingMode.WIREFRAME) 1.2f else 0.9f)
-            }
-            gx += step
-        }
-        var gy = y0
-        while (gy <= y1 + 1e-3f) {
-            val pA = project(x0, gy, z1)
-            val pB = project(x1, gy, z1)
-            if (pA.isValid() && pB.isValid()) {
-                drawLine(gridLineColor, pA, pB, strokeWidth = if (shadingMode == ShadingMode.WIREFRAME) 1.2f else 0.9f)
-            }
-            gy += step
-        }
-
-        val strokeColor = if (shadingMode == ShadingMode.WIREFRAME) Color(0xFF38BDF8) else Color(0x9994A3B8)
-        val edges = arrayOf(
-            Pair(0, 1), Pair(1, 2), Pair(2, 3), Pair(3, 0),
-            Pair(4, 5), Pair(5, 6), Pair(6, 7), Pair(7, 4),
-            Pair(0, 4), Pair(1, 5), Pair(2, 6), Pair(3, 7)
-        )
-        for ((a, b) in edges) {
-            drawLine(strokeColor, corners[a], corners[b], strokeWidth = if (shadingMode == ShadingMode.WIREFRAME) 1.8f else 1.2f)
-        }
-    }
-}
-
-/**
- * Robust 3D Milled Workpiece HeightMap renderer with zero allocation during rotation
- */
-private fun DrawScope.drawMilledHeightmap(
-    hm: HeightMap,
-    stock: Stock,
-    shadingMode: ShadingMode,
-    transparency: Float,
-    reusablePath: Path,
-    project: (Double, Double, Double) -> Offset
-) {
-    val zTop = hm.zTop
-    val zBot = hm.zBottom
-    val curZ = hm.curZ
-    val nx = minOf(hm.nx, curZ.size)
-    val ny = minOf(hm.ny, curZ.firstOrNull()?.size ?: 0)
-    if (nx <= 1 || ny <= 1) return
-
-    val dx = hm.dx
-    val dy = hm.dy
-    val x0 = hm.xMin
-    val y0 = hm.yMin
-
-    val isWireframe = shadingMode == ShadingMode.WIREFRAME
-    val alpha = if (shadingMode == ShadingMode.TRANSPARENT) transparency.coerceIn(0.15f, 0.85f) else 0.90f
-
-    val uncutColor = parseHexColor(stock.color, Color(0xFF7080B0)).copy(alpha = alpha)
-    val gridLineColor = if (isWireframe) Color(0xFF38BDF8) else Color(0x5594A3B8)
-
-    // 1. Draw Stock bounding contours
-    val p00Bot = project(x0, y0, zBot)
-    val p10Bot = project(x0 + nx * dx, y0, zBot)
-    val p11Bot = project(x0 + nx * dx, y0 + ny * dy, zBot)
-    val p01Bot = project(x0, y0 + ny * dy, zBot)
-
-    val p00Top = project(x0, y0, zTop)
-    val p10Top = project(x0 + nx * dx, y0, zTop)
-    val p11Top = project(x0 + nx * dx, y0 + ny * dy, zTop)
-    val p01Top = project(x0, y0 + ny * dy, zTop)
-
-    if (p00Bot.isValid() && p10Bot.isValid()) drawLine(Color(0x6694A3B8), p00Bot, p10Bot, strokeWidth = 1.2f)
-    if (p10Bot.isValid() && p11Bot.isValid()) drawLine(Color(0x6694A3B8), p10Bot, p11Bot, strokeWidth = 1.2f)
-    if (p11Bot.isValid() && p01Bot.isValid()) drawLine(Color(0x6694A3B8), p11Bot, p01Bot, strokeWidth = 1.2f)
-    if (p01Bot.isValid() && p00Bot.isValid()) drawLine(Color(0x6694A3B8), p01Bot, p00Bot, strokeWidth = 1.2f)
-
-    if (p00Bot.isValid() && p00Top.isValid()) drawLine(Color(0x6694A3B8), p00Bot, p00Top, strokeWidth = 1.2f)
-    if (p10Bot.isValid() && p10Top.isValid()) drawLine(Color(0x6694A3B8), p10Bot, p10Top, strokeWidth = 1.2f)
-    if (p11Bot.isValid() && p11Top.isValid()) drawLine(Color(0x6694A3B8), p11Bot, p11Top, strokeWidth = 1.2f)
-    if (p01Bot.isValid() && p01Top.isValid()) drawLine(Color(0x6694A3B8), p01Bot, p01Top, strokeWidth = 1.2f)
-
-    // 2. Base top surface of stock
-    if (!isWireframe && p00Top.isValid() && p10Top.isValid() && p11Top.isValid() && p01Top.isValid()) {
-        reusablePath.rewind()
-        reusablePath.moveTo(p00Top.x, p00Top.y)
-        reusablePath.lineTo(p10Top.x, p10Top.y)
-        reusablePath.lineTo(p11Top.x, p11Top.y)
-        reusablePath.lineTo(p01Top.x, p01Top.y)
-        reusablePath.close()
-        drawPath(reusablePath, uncutColor)
-    }
-
-    // 3. Draw grid lines on the stock top surface according to dx & dy
-    for (ix in 0..nx) {
-        val gx = x0 + ix * dx
-        val pStart = project(gx, y0, zTop)
-        val pEnd = project(gx, y0 + ny * dy, zTop)
-        if (pStart.isValid() && pEnd.isValid()) {
-            drawLine(gridLineColor, pStart, pEnd, strokeWidth = if (isWireframe) 1.2f else 0.8f)
-        }
-    }
-    for (iy in 0..ny) {
-        val gy = y0 + iy * dy
-        val pStart = project(x0, gy, zTop)
-        val pEnd = project(x0 + nx * dx, gy, zTop)
-        if (pStart.isValid() && pEnd.isValid()) {
-            drawLine(gridLineColor, pStart, pEnd, strokeWidth = if (isWireframe) 1.2f else 0.8f)
-        }
-    }
-
-    // 4. Draw 3D Milled Facets at step = 1 (every voxel accurately rendered matching user grid precision)
-    for (ix in 0 until nx - 1) {
-        val px = x0 + ix * dx
-        val pxNext = px + dx
-
-        for (iy in 0 until ny - 1) {
-            val py = y0 + iy * dy
-            val pyNext = py + dy
-
-            val z00 = curZ[ix][iy]
-            val z10 = curZ[ix + 1][iy]
-            val z11 = curZ[ix + 1][iy + 1]
-            val z01 = curZ[ix][iy + 1]
-
-            val isCut = (z00 < zTop - 0.02 || z10 < zTop - 0.02 || z11 < zTop - 0.02 || z01 < zTop - 0.02)
-            if (!isCut) continue
-
-            val pt00 = project(px, py, z00)
-            val pt10 = project(pxNext, py, z10)
-            val pt11 = project(pxNext, pyNext, z11)
-            val pt01 = project(px, pyNext, z01)
-
-            if (!pt00.isValid() || !pt10.isValid() || !pt11.isValid() || !pt01.isValid()) continue
-
-            if (!isWireframe) {
-                reusablePath.rewind()
-                reusablePath.moveTo(pt00.x, pt00.y)
-                reusablePath.lineTo(pt10.x, pt10.y)
-                reusablePath.lineTo(pt11.x, pt11.y)
-                reusablePath.lineTo(pt01.x, pt01.y)
-                reusablePath.close()
-
-                val minLocalZ = minOf(z00, z10, z11, z01)
-                val depthFrac = (((zTop - minLocalZ) / max(0.1, zTop - zBot)).toFloat()).coerceIn(0f, 1f)
-                val cellColor = Color(
-                    red = (0.80f - depthFrac * 0.35f).coerceIn(0f, 1f),
-                    green = (0.85f - depthFrac * 0.30f).coerceIn(0f, 1f),
-                    blue = (0.95f - depthFrac * 0.20f).coerceIn(0f, 1f),
-                    alpha = 0.95f
-                )
-                drawPath(reusablePath, cellColor)
-            }
-
-            // Draw cut mesh grid lines for this cell
-            val lineCol = if (isWireframe) Color(0xFF38BDF8) else Color(0xFF0284C7)
-            val lw = if (isWireframe) 1.2f else 1.0f
-            drawLine(lineCol, pt00, pt10, strokeWidth = lw)
-            drawLine(lineCol, pt10, pt11, strokeWidth = lw)
-            drawLine(lineCol, pt11, pt01, strokeWidth = lw)
-            drawLine(lineCol, pt01, pt00, strokeWidth = lw)
-        }
-    }
-}
-
-private fun DrawScope.drawArcSegment(
-    seg: Segment,
-    project: (Double, Double, Double) -> Offset
-) {
-    val r = hypot(seg.x0 - seg.cx, seg.y0 - seg.cy)
-    if (r < 1e-4 || !r.isFinite()) return
-    val a0 = atan2(seg.y0 - seg.cy, seg.x0 - seg.cx)
-    var a1 = atan2(seg.y1 - seg.cy, seg.x1 - seg.cx)
-    if (!a0.isFinite() || !a1.isFinite()) return
-
-    var da = a1 - a0
-    if (seg.cw) {
-        while (da > 0) da -= 2 * Math.PI
-    } else {
-        while (da < 0) da += 2 * Math.PI
-    }
-
-    val n = 16
-    var prevP = project(seg.x0, seg.y0, seg.z0)
-    val color = parseHexColor(seg.toolColor, Color(0xFF38BDF8))
-
-    for (k in 1..n) {
-        val t = k.toDouble() / n
-        val a = a0 + da * t
-        val curX = seg.cx + r * cos(a)
-        val curY = seg.cy + r * sin(a)
-        val curZ = seg.z0 + (seg.z1 - seg.z0) * t
-        val curP = project(curX, curY, curZ)
-        if (prevP.isValid() && curP.isValid()) {
-            drawLine(color, prevP, curP, strokeWidth = 3.5f, cap = StrokeCap.Round)
-        }
-        prevP = curP
-    }
-}
-
-private fun DrawScope.drawToolCutter(
-    x: Double, y: Double, z: Double,
-    toolD: Double,
-    toolColor: Color,
-    baseScale: Float,
-    project: (Double, Double, Double) -> Offset
-) {
-    val tip = project(x, y, z)
-    val top = project(x, y, z + 12.0)
-
-    if (tip.isValid() && top.isValid()) {
-        drawLine(
-            color = toolColor,
-            start = tip,
-            end = top,
-            strokeWidth = (toolD.toFloat() * baseScale * 0.5f).coerceIn(4f, 20f),
-            cap = StrokeCap.Round
-        )
-
-        drawCircle(
-            color = Color(0xFFF59E0B),
-            radius = 4.5f,
-            center = tip
-        )
-    }
-}
-
-private fun DrawScope.drawMiniTriad(azimuth: Float, elevation: Float, origin: Offset) {
-    val azRad = Math.toRadians(azimuth.toDouble())
-    val elRad = Math.toRadians(elevation.toDouble())
-    val len = 24f
-
-    fun triadProj(x: Float, y: Float, z: Float): Offset {
-        val cosAz = cos(azRad).toFloat()
-        val sinAz = sin(azRad).toFloat()
-        val cosEl = cos(elRad).toFloat()
-        val sinEl = sin(elRad).toFloat()
-
-        val rx = x * cosAz - y * sinAz
-        val ry = x * sinAz + y * cosAz
-        val rz = z
-
-        val sx = rx
-        val sy = -ry * sinEl - rz * cosEl
-        val rxRes = origin.x + sx * len
-        val ryRes = origin.y + sy * len
-        return if (rxRes.isFinite() && ryRes.isFinite()) Offset(rxRes, ryRes) else origin
-    }
-
-    val px = triadProj(1f, 0f, 0f)
-    val py = triadProj(0f, 1f, 0f)
-    val pz = triadProj(0f, 0f, 1f)
-
-    if (px.isValid()) drawLine(Color(0xFFEF4444), origin, px, strokeWidth = 3f)
-    if (py.isValid()) drawLine(Color(0xFF22C55E), origin, py, strokeWidth = 3f)
-    if (pz.isValid()) drawLine(Color(0xFF3B82F6), origin, pz, strokeWidth = 3f)
-}
-
-private fun parseHexColor(hex: String?, defaultColor: Color): Color {
-    if (hex.isNullOrBlank()) return defaultColor
-    return try {
-        val clean = hex.removePrefix("#")
-        val colorInt = clean.toLong(16)
-        if (clean.length == 6) {
-            Color((0xFF000000 or colorInt).toInt())
-        } else {
-            Color(colorInt.toInt())
-        }
-    } catch (_: Exception) {
-        defaultColor
     }
 }

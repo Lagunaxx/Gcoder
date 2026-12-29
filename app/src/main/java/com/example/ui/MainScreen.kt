@@ -350,7 +350,9 @@ fun MainScreen(viewModel: MainViewModel) {
                                 onChangeShadingMode = { viewModel.updateShadingMode(it) },
                                 onChangeTransparency = { viewModel.updateTransparency(it) },
                                 onChangeGridSize = { viewModel.updateGridSize(it) },
-                                onOpenGridDialog = { showGridSettingsDialog = true }
+                                onOpenGridDialog = { showGridSettingsDialog = true },
+                                usedGpu = stats.usedGpu,
+                                computeTimeMs = stats.computeTimeMs
                             )
                         }
                         PlayController(
@@ -479,7 +481,9 @@ fun MainScreen(viewModel: MainViewModel) {
                                 onChangeShadingMode = { viewModel.updateShadingMode(it) },
                                 onChangeTransparency = { viewModel.updateTransparency(it) },
                                 onChangeGridSize = { viewModel.updateGridSize(it) },
-                                onOpenGridDialog = { showGridSettingsDialog = true }
+                                onOpenGridDialog = { showGridSettingsDialog = true },
+                                usedGpu = stats.usedGpu,
+                                computeTimeMs = stats.computeTimeMs
                             )
                         }
                         PlayController(
@@ -648,12 +652,16 @@ fun MainScreen(viewModel: MainViewModel) {
     if (showToolDialog) {
         ToolDialog(
             initialTool = toolToEdit,
+            projectVariables = variables,
+            evaluatedVars = evaluatedVars,
+            projectCommands = commands,
             onDismiss = { showToolDialog = false },
             onConfirm = { t ->
-                if (toolToEdit == null) {
+                val editing = toolToEdit
+                if (editing == null) {
                     viewModel.addTool(t)
                 } else {
-                    viewModel.editTool(t)
+                    viewModel.editTool(t, previousNumber = editing.number)
                 }
                 showToolDialog = false
             }
@@ -664,12 +672,16 @@ fun MainScreen(viewModel: MainViewModel) {
     if (showVarDialog) {
         VarDialog(
             initialVar = varToEdit,
+            projectVariables = variables,
+            evaluatedVars = evaluatedVars,
+            projectCommands = commands,
             onDismiss = { showVarDialog = false },
             onConfirm = { v ->
-                if (varToEdit == null) {
+                val editing = varToEdit
+                if (editing == null) {
                     viewModel.addVariable(v)
                 } else {
-                    viewModel.editVariable(v)
+                    viewModel.editVariable(v, previousName = editing.name)
                 }
                 showVarDialog = false
             }
@@ -680,6 +692,9 @@ fun MainScreen(viewModel: MainViewModel) {
     if (showStockDialog) {
         StockDialog(
             initialStock = stock,
+            projectVariables = variables,
+            evaluatedVars = evaluatedVars,
+            projectCommands = commands,
             onDismiss = { showStockDialog = false },
             onConfirm = { newStock ->
                 viewModel.updateStock(newStock)
@@ -734,12 +749,15 @@ fun MainScreen(viewModel: MainViewModel) {
         )
     }
 
-    // Grid Size Dialog (Direct numeric input)
+    // Grid Size Dialog (Direct numeric/formula input)
     if (showGridSettingsDialog) {
         GridDialog(
             initialSizeMm = settings.voxelXy,
-            stockWidth = stock?.x ?: 100.0,
-            stockHeight = stock?.y ?: 80.0,
+            stockWidth = stock.x,
+            stockHeight = stock.y,
+            projectVariables = variables,
+            evaluatedVars = evaluatedVars,
+            projectCommands = commands,
             onDismiss = { showGridSettingsDialog = false },
             onConfirm = { newSize ->
                 viewModel.updateGridSize(newSize)
@@ -1061,6 +1079,7 @@ private fun WorkTabContent(
                 settings = settings,
                 evaluatedVars = evaluatedVars,
                 varAddressMap = varAddressMap,
+                commands = commands,
                 onAddVar = onAddVar,
                 onEditVar = onEditVar,
                 onDeleteVar = { viewModel.deleteVariable(it) },

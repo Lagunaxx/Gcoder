@@ -68,223 +68,252 @@ fun PseudocodeTab(
     }
 
     Column(modifier = modifier.fillMaxSize().background(Color(0xFF0F172A))) {
-        // Quick Action Bar for Commands + Explicit Translate button
+        // Compact 2-Row Action Bar:
+        // Row 1: Single item editing (+ Команда, Edit, Duplicate, Up, Down, Delete)
+        // Row 2: Range selection, Functions, and Translate
         Surface(
             color = Color(0xFF1E293B),
             tonalElevation = 2.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Button(
-                    onClick = onAddCommand,
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("add_command_button")
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Команда", fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                }
-
-                // Explicit MANUAL Translate Button (no auto-translation)
-                if (editingFunctionName == null) {
-                    Button(
-                        onClick = onTranslateCode,
-                        enabled = commands.isNotEmpty(),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (isGCodeOutdated) Color(0xFFD97706) else Color(0xFF059669),
-                            disabledContainerColor = Color(0xFF334155)
-                        ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        shape = RoundedCornerShape(8.dp),
+            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides androidx.compose.ui.unit.Dp.Unspecified) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // Row 1: Editing selected item
+                    Row(
                         modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("translate_code_button")
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = if (isGCodeOutdated) "Транслировать код *" else "Транслировать код",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
-                        )
-                    }
-
-                    // Range Selection toggle button (for converting a block of lines into a function)
-                    if (isRangeSelectMode) {
                         Button(
-                            onClick = onToggleRangeSelectMode,
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0D9488)),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            shape = RoundedCornerShape(8.dp),
+                            onClick = onAddCommand,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                            shape = RoundedCornerShape(7.dp),
                             modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("range_select_button")
+                                .height(30.dp)
+                                .testTag("add_command_button")
                         ) {
-                            Icon(Icons.Default.SelectAll, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = if (selectedRange != null) "Диапазон ${selectedRange.first + 1}–${selectedRange.last + 1}" else "Диапазон...",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White
+                            Icon(Icons.Default.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text("Команда", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                        }
+
+                        Spacer(modifier = Modifier.width(2.dp))
+
+                        val hasSel = selectedIndex in commands.indices
+                        IconButton(
+                            onClick = { if (selectedIndex >= 0) onEditCommand(selectedIndex) },
+                            enabled = hasSel,
+                            modifier = Modifier
+                                .size(width = 36.dp, height = 30.dp)
+                                .testTag("edit_command_button")
+                        ) {
+                            Icon(
+                                Icons.Default.Edit,
+                                contentDescription = "Изменить",
+                                tint = if (hasSel) Color(0xFF38BDF8) else Color(0xFF475569),
+                                modifier = Modifier.size(18.dp)
                             )
                         }
-                    } else {
-                        OutlinedButton(
-                            onClick = onToggleRangeSelectMode,
-                            enabled = commands.isNotEmpty(),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("range_select_button")
-                        ) {
-                            Icon(Icons.Default.SelectAll, contentDescription = null, tint = if (commands.isNotEmpty()) Color(0xFF2DD4BF) else Color(0xFF475569), modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Диапазон", fontSize = 12.sp, color = if (commands.isNotEmpty()) Color(0xFF2DD4BF) else Color(0xFF475569), fontWeight = FontWeight.Medium)
-                        }
-                    }
 
-                    // Function Load & Save buttons directly in the pseudocode editor
-                    OutlinedButton(
-                        onClick = onLoadFunction,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("load_function_button")
-                    ) {
-                        Icon(Icons.Default.Functions, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Загрузить fn", fontSize = 12.sp, color = Color(0xFF38BDF8), fontWeight = FontWeight.Medium)
-                    }
-
-                    if (selectedRange != null) {
-                        Button(
-                            onClick = onSaveToFunction,
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("save_to_function_button")
+                        IconButton(
+                            onClick = { if (selectedIndex >= 0) onDuplicateCommand(selectedIndex) },
+                            enabled = hasSel,
+                            modifier = Modifier.size(width = 36.dp, height = 30.dp)
                         ) {
-                            Icon(Icons.Default.SaveAs, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "В функцию (${selectedRange.first + 1}–${selectedRange.last + 1})",
-                                fontSize = 12.sp,
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold
+                            Icon(
+                                Icons.Default.ContentCopy,
+                                contentDescription = "Дублировать",
+                                tint = if (hasSel) Color(0xFFCBD5E1) else Color(0xFF475569),
+                                modifier = Modifier.size(17.dp)
                             )
                         }
-                    } else {
-                        OutlinedButton(
-                            onClick = onSaveToFunction,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("save_to_function_button")
+
+                        IconButton(
+                            onClick = { if (selectedIndex > 0) onMoveCommand(selectedIndex, -1) },
+                            enabled = selectedIndex > 0,
+                            modifier = Modifier.size(width = 36.dp, height = 30.dp)
                         ) {
-                            Icon(Icons.Default.SaveAs, contentDescription = null, tint = Color(0xFF6EE7B7), modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("В функцию", fontSize = 12.sp, color = Color(0xFF6EE7B7), fontWeight = FontWeight.Medium)
+                            Icon(
+                                Icons.Default.ArrowUpward,
+                                contentDescription = "Вверх",
+                                tint = if (selectedIndex > 0) Color(0xFFCBD5E1) else Color(0xFF475569),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { if (selectedIndex in 0 until commands.size - 1) onMoveCommand(selectedIndex, 1) },
+                            enabled = selectedIndex in 0 until commands.size - 1,
+                            modifier = Modifier.size(width = 36.dp, height = 30.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.ArrowDownward,
+                                contentDescription = "Вниз",
+                                tint = if (selectedIndex in 0 until commands.size - 1) Color(0xFFCBD5E1) else Color(0xFF475569),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { if (hasSel) onDeleteCommand(selectedIndex) },
+                            enabled = hasSel,
+                            modifier = Modifier
+                                .size(width = 36.dp, height = 30.dp)
+                                .testTag("delete_command_button")
+                        ) {
+                            Icon(
+                                Icons.Default.Delete,
+                                contentDescription = "Удалить",
+                                tint = if (hasSel) Color(0xFFEF4444) else Color(0xFF475569),
+                                modifier = Modifier.size(18.dp)
+                            )
                         }
                     }
-                } else {
-                    Button(
-                        onClick = onSaveEditingFunction,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        shape = RoundedCornerShape(8.dp),
+
+                    HorizontalDivider(color = Color(0xFF334155), thickness = 1.dp)
+
+                    // Row 2: Range selection, Functions, and Translate
+                    Row(
                         modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("save_editing_function_button")
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Default.Save, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Сохранить $editingFunctionName", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                    }
+                        if (editingFunctionName == null) {
+                            Button(
+                                onClick = onTranslateCode,
+                                enabled = commands.isNotEmpty(),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (isGCodeOutdated) Color(0xFFD97706) else Color(0xFF059669),
+                                    disabledContainerColor = Color(0xFF334155)
+                                ),
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                                shape = RoundedCornerShape(7.dp),
+                                modifier = Modifier
+                                    .height(30.dp)
+                                    .testTag("translate_code_button")
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = if (isGCodeOutdated) "Транслировать *" else "Транслировать",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                            }
 
-                    OutlinedButton(
-                        onClick = onCloseEditingFunction,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.heightIn(min = 48.dp)
-                    ) {
-                        Text("К программе", fontSize = 12.sp, color = Color(0xFFCBD5E1))
-                    }
-                }
+                            if (isRangeSelectMode) {
+                                Button(
+                                    onClick = onToggleRangeSelectMode,
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0D9488)),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    shape = RoundedCornerShape(7.dp),
+                                    modifier = Modifier
+                                        .height(30.dp)
+                                        .testTag("range_select_button")
+                                ) {
+                                    Icon(Icons.Default.SelectAll, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(
+                                        text = if (selectedRange != null) "Диапазон ${selectedRange.first + 1}–${selectedRange.last + 1}" else "Диапазон...",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = onToggleRangeSelectMode,
+                                    enabled = commands.isNotEmpty(),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    shape = RoundedCornerShape(7.dp),
+                                    modifier = Modifier
+                                        .height(30.dp)
+                                        .testTag("range_select_button")
+                                ) {
+                                    Icon(Icons.Default.SelectAll, contentDescription = null, tint = if (commands.isNotEmpty()) Color(0xFF2DD4BF) else Color(0xFF475569), modifier = Modifier.size(15.dp))
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text("Диапазон", fontSize = 11.sp, color = if (commands.isNotEmpty()) Color(0xFF2DD4BF) else Color(0xFF475569), fontWeight = FontWeight.Medium)
+                                }
+                            }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = { if (selectedIndex >= 0) onEditCommand(selectedIndex) },
-                        enabled = selectedIndex in commands.indices,
-                        modifier = Modifier.testTag("edit_command_button")
-                    ) {
-                        Icon(
-                            Icons.Default.Edit,
-                            contentDescription = "Изменить",
-                            tint = if (selectedIndex in commands.indices) Color(0xFF38BDF8) else Color(0xFF475569)
-                        )
-                    }
+                            OutlinedButton(
+                                onClick = onLoadFunction,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                shape = RoundedCornerShape(7.dp),
+                                modifier = Modifier
+                                    .height(30.dp)
+                                    .testTag("load_function_button")
+                            ) {
+                                Icon(Icons.Default.Functions, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text("Загрузить fn", fontSize = 11.sp, color = Color(0xFF38BDF8), fontWeight = FontWeight.Medium)
+                            }
 
-                    IconButton(
-                        onClick = { if (selectedIndex >= 0) onDuplicateCommand(selectedIndex) },
-                        enabled = selectedIndex in commands.indices
-                    ) {
-                        Icon(
-                            Icons.Default.ContentCopy,
-                            contentDescription = "Дублировать",
-                            tint = if (selectedIndex in commands.indices) Color(0xFFCBD5E1) else Color(0xFF475569)
-                        )
-                    }
+                            if (selectedRange != null) {
+                                Button(
+                                    onClick = onSaveToFunction,
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    shape = RoundedCornerShape(7.dp),
+                                    modifier = Modifier
+                                        .height(30.dp)
+                                        .testTag("save_to_function_button")
+                                ) {
+                                    Icon(Icons.Default.SaveAs, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(
+                                        text = "В функцию (${selectedRange.first + 1}–${selectedRange.last + 1})",
+                                        fontSize = 11.sp,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = onSaveToFunction,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    shape = RoundedCornerShape(7.dp),
+                                    modifier = Modifier
+                                        .height(30.dp)
+                                        .testTag("save_to_function_button")
+                                ) {
+                                    Icon(Icons.Default.SaveAs, contentDescription = null, tint = Color(0xFF6EE7B7), modifier = Modifier.size(15.dp))
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text("В функцию", fontSize = 11.sp, color = Color(0xFF6EE7B7), fontWeight = FontWeight.Medium)
+                                }
+                            }
+                        } else {
+                            Button(
+                                onClick = onSaveEditingFunction,
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                shape = RoundedCornerShape(7.dp),
+                                modifier = Modifier
+                                    .height(30.dp)
+                                    .testTag("save_editing_function_button")
+                            ) {
+                                Icon(Icons.Default.Save, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text("Сохранить $editingFunctionName", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                            }
 
-                    IconButton(
-                        onClick = { if (selectedIndex > 0) onMoveCommand(selectedIndex, -1) },
-                        enabled = selectedIndex > 0
-                    ) {
-                        Icon(
-                            Icons.Default.ArrowUpward,
-                            contentDescription = "Вверх",
-                            tint = if (selectedIndex > 0) Color(0xFFCBD5E1) else Color(0xFF475569)
-                        )
-                    }
-
-                    IconButton(
-                        onClick = { if (selectedIndex in 0 until commands.size - 1) onMoveCommand(selectedIndex, 1) },
-                        enabled = selectedIndex in 0 until commands.size - 1
-                    ) {
-                        Icon(
-                            Icons.Default.ArrowDownward,
-                            contentDescription = "Вниз",
-                            tint = if (selectedIndex in 0 until commands.size - 1) Color(0xFFCBD5E1) else Color(0xFF475569)
-                        )
-                    }
-
-                    IconButton(
-                        onClick = { if (selectedIndex in commands.indices) onDeleteCommand(selectedIndex) },
-                        enabled = selectedIndex in commands.indices,
-                        modifier = Modifier.testTag("delete_command_button")
-                    ) {
-                        Icon(
-                            Icons.Default.Delete,
-                            contentDescription = "Удалить",
-                            tint = if (selectedIndex in commands.indices) Color(0xFFEF4444) else Color(0xFF475569)
-                        )
+                            OutlinedButton(
+                                onClick = onCloseEditingFunction,
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                                shape = RoundedCornerShape(7.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text("К программе", fontSize = 11.sp, color = Color(0xFFCBD5E1))
+                            }
+                        }
                     }
                 }
             }

@@ -21,14 +21,17 @@ class FormulaEval(
         val s = value.toString().trim()
         if (s.isEmpty()) return 0.0
 
-        s.toDoubleOrNull()?.let { return it }
+        val normalized = normalizeStandaloneDecimal(s)
+        normalized.toDoubleOrNull()?.let { return it }
 
-        var expr = s
+        var expr = normalized
         if (expr.startsWith("{") && expr.endsWith("}")) {
             expr = expr.substring(1, expr.length - 1).trim()
         } else if (expr.startsWith("[") && expr.endsWith("]") && isMatchingOuterPair(expr, '[', ']')) {
             expr = expr.substring(1, expr.length - 1).trim()
         }
+        val innerNorm = normalizeStandaloneDecimal(expr)
+        innerNorm.toDoubleOrNull()?.let { return it }
 
         return try {
             eval(expr)
@@ -343,6 +346,68 @@ class FormulaEval(
     companion object {
         private val HASH_NUM_RE = Regex("#(\\d+)")
         private val WORD_RE = Regex("[A-Za-z_]\\w*")
+        private val COMMA_DECIMAL_RE = Regex("^[+-]?\\d+,\\d+$")
+        private val PLAIN_NUMBER_RE = Regex("^[+-]?\\d+(?:[.,]\\d+)?$")
+
+        fun normalizeStandaloneDecimal(raw: String): String {
+            val t = raw.trim()
+            return if (COMMA_DECIMAL_RE.matches(t)) t.replace(',', '.') else t
+        }
+
+        fun isPlainNumberLiteral(raw: String): Boolean {
+            val t = raw.trim()
+            return t.isNotEmpty() && PLAIN_NUMBER_RE.matches(t)
+        }
+
+        fun hasVariableOrHash(raw: String): Boolean {
+            val t = raw.trim()
+            return t.contains('#') || WORD_RE.containsMatchIn(t)
+        }
+
+        /**
+         * Evaluates any expression fields (*Expr) on tools using [env] and returns
+         * resolved tools plus any evaluation warnings.
+         */
+        fun resolveTools(
+            toolsList: List<com.example.model.Tool>,
+            env: Map<String, Double>
+        ): Pair<List<com.example.model.Tool>, List<String>> {
+            val warnings = mutableListOf<String>()
+            val resolved = toolsList.map { tool ->
+                val num = if (tool.numberExpr.isNotBlank()) {
+                    val fe = FormulaEval(env)
+                    val v = fe.resolveNumber(tool.numberExpr)
+                    if (fe.lastError != null) warnings.add("Инструмент '${tool.name}' (T): ${fe.lastError}")
+                    val rounded = Math.round(v).toInt()
+                    if (rounded > 0) rounded else tool.number
+                } else tool.number
+
+                val dia = if (tool.diameterExpr.isNotBlank()) {
+                    val fe = FormulaEval(env)
+                    val v = fe.resolveNumber(tool.diameterExpr)
+                    if (fe.lastError != null) warnings.add("Инструмент T$num (D): ${fe.lastError}")
+                    if (v > 0.0) v else tool.diameter
+                } else tool.diameter
+
+                val feed = if (tool.feedExpr.isNotBlank()) {
+                    val fe = FormulaEval(env)
+                    val v = fe.resolveNumber(tool.feedExpr)
+                    if (fe.lastError != null) warnings.add("Инструмент T$num (F): ${fe.lastError}")
+                    if (v > 0.0) v else tool.feed
+                } else tool.feed
+
+                val rpm = if (tool.rpmExpr.isNotBlank()) {
+                    val fe = FormulaEval(env)
+                    val v = fe.resolveNumber(tool.rpmExpr)
+                    if (fe.lastError != null) warnings.add("Инструмент T$num (RPM): ${fe.lastError}")
+                    val rounded = Math.round(v).toInt()
+                    if (rounded >= 0) rounded else tool.rpm
+                } else tool.rpm
+
+                tool.copy(number = num, diameter = dia, feed = feed, rpm = rpm)
+            }
+            return Pair(resolved, warnings)
+        }
 
         fun formatCleanNumber(v: Double, maxDecimals: Int = 4): String {
             if (v == 0.0) return "0"

@@ -6,21 +6,43 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.example.core.FormulaEval
+import com.example.model.Command
 import com.example.model.UserVar
 
 @Composable
 fun VarDialog(
     initialVar: UserVar? = null,
+    projectVariables: List<UserVar> = emptyList(),
+    evaluatedVars: Map<String, Double> = emptyMap(),
+    projectCommands: List<Command> = emptyList(),
     onDismiss: () -> Unit,
     onConfirm: (UserVar) -> Unit
 ) {
     var name by remember { mutableStateOf(initialVar?.name ?: "W") }
     var value by remember { mutableStateOf(initialVar?.value ?: "60") }
+
+    val variableSuggestions = remember(projectVariables, evaluatedVars, projectCommands, name) {
+        val currentName = name.trim()
+        AutocompleteHelper.collectProjectVariables(projectVariables, evaluatedVars, projectCommands)
+            .filterNot { it.value == currentName }
+    }
+
+    val previewEval = remember(value, evaluatedVars) {
+        val t = value.trim()
+        if (t.isEmpty()) Pair(null, null)
+        else {
+            val fe = FormulaEval(evaluatedVars)
+            val v = fe.resolveNumber(t)
+            Pair(v, fe.lastError)
+        }
+    }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -43,19 +65,47 @@ fun VarDialog(
                     value = name,
                     onValueChange = { name = it },
                     label = { Text("Имя переменной (W, L, STEP, #100)") },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = OutlinedTextFieldDefaults.colors(focusedTextColor = Color.White, unfocusedTextColor = Color.White)
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("var_name_input"),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedBorderColor = Color(0xFF38BDF8),
+                        unfocusedBorderColor = Color(0xFF475569)
+                    )
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                OutlinedTextField(
+                AutocompleteOutlinedTextField(
                     value = value,
                     onValueChange = { value = it },
+                    suggestions = variableSuggestions,
+                    mode = AutocompleteMode.EXPRESSION,
                     label = { Text("Значение или формула") },
                     placeholder = { Text("100, {W*2}, {L//STEP + 1}") },
+                    isError = previewEval.second != null,
+                    supportingText = when {
+                        previewEval.second != null -> {
+                            { Text(previewEval.second!!, color = Color(0xFFEF4444), fontSize = 11.sp) }
+                        }
+                        previewEval.first != null && value.isNotBlank() && !FormulaEval.isPlainNumberLiteral(value) -> {
+                            {
+                                Text(
+                                    "= ${FormulaEval.formatCleanNumber(previewEval.first!!)}",
+                                    color = Color(0xFF34D399),
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+                        else -> null
+                    },
                     modifier = Modifier.fillMaxWidth(),
-                    colors = OutlinedTextFieldDefaults.colors(focusedTextColor = Color.White, unfocusedTextColor = Color.White)
+                    fieldModifier = Modifier.testTag("var_value_input"),
+                    popupTestTag = "var_value_popup"
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -81,8 +131,14 @@ fun VarDialog(
                                 onConfirm(UserVar(cleanName, value.trim()))
                             }
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
-                        modifier = Modifier.height(48.dp)
+                        enabled = name.trim().isNotEmpty(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF0284C7),
+                            disabledContainerColor = Color(0xFF334155)
+                        ),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("var_save_button")
                     ) {
                         Text("Сохранить", color = Color.White, fontWeight = FontWeight.Bold)
                     }

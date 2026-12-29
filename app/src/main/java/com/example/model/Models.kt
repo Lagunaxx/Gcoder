@@ -8,7 +8,11 @@ data class Tool(
     val rpm: Int,
     val color: String = "#3399FF",
     val lengthOffset: Double = 0.0,
-    val radiusOffset: Double = 0.0
+    val radiusOffset: Double = 0.0,
+    val numberExpr: String = "",
+    val diameterExpr: String = "",
+    val feedExpr: String = "",
+    val rpmExpr: String = ""
 )
 
 data class Stock(

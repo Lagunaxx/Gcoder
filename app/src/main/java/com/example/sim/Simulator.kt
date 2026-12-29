@@ -14,7 +14,8 @@ class Simulator(
     val functionsList: List<FunctionDef> = emptyList(),
     val preamble: List<Command> = emptyList(),
     val postamble: List<Command> = emptyList(),
-    private val useDegreesForTrig: Boolean = false
+    private val useDegreesForTrig: Boolean = false,
+    private val useGpuEngine: Boolean = true
 ) {
     val tools = toolsList.associateBy { it.number }
     val functions = functionsList.associateBy { it.name }
@@ -54,7 +55,8 @@ class Simulator(
             functionsList = emptyList(),
             preamble = emptyList(), // G-code already includes preamble & postamble!
             postamble = emptyList(),
-            useDegreesForTrig = true
+            useDegreesForTrig = true,
+            useGpuEngine = useGpuEngine
         )
         return gcodeSim.trace(
             commands = parseRes.commands,
@@ -160,36 +162,13 @@ class Simulator(
             )
         }
 
-        fun checkCollision(seg: Segment) {
-            if (hm == null || !checkCollisions) return
-            val radius = seg.toolD / 2.0
-            val len = hypot(seg.x1 - seg.x0, seg.y1 - seg.y0)
-            val step = max(hm.dx * 0.5, 0.2)
-            val n = max(2, (len / step).toInt() + 1)
-            var inside = false
-
-            for (i in 0..n) {
-                val t = i.toDouble() / n
-                val px = seg.x0 + (seg.x1 - seg.x0) * t
-                val py = seg.y0 + (seg.y1 - seg.y0) * t
-                val pz = seg.z0 + (seg.z1 - seg.z0) * t
-                val hmax = hm.maxHeightInDisc(px, py, radius)
-                if (pz < hmax - 1e-4) {
-                    inside = true
-                    break
-                }
+        fun recordCollision(seg: Segment) {
+            val reason = when {
+                seg.probe && seg.spindleOn -> "PROBE при включённом шпинделе"
+                seg.rapid -> "RAPID в материале"
+                seg.drill -> "Сверление при выключенном шпинделе"
+                else -> "FEED при выключенном шпинделе"
             }
-
-            if (!inside) return
-            val reason = if (seg.rapid) {
-                if (settings.ignoreRapidInMaterial) return
-                "RAPID в материале"
-            } else if (!seg.spindleOn) {
-                "FEED при выключенном шпинделе"
-            } else {
-                return
-            }
-
             seg.collision = true
             seg.collisionReason = reason
             collisionCount++
@@ -202,11 +181,72 @@ class Simulator(
             collisions.add(CollisionInfo(mappedPseudoIdx, reason, seg.x1, seg.y1, seg.z1, gLineIndex = gLineIdx, nLabel = nLabel))
         }
 
-        fun applyCut(seg: Segment) {
-            if (hm == null || seg.collision || !seg.spindleOn) return
+        fun checkCollisionCpu(seg: Segment, map: HeightMap): Boolean {
+            if (!checkCollisions) return false
+            if (seg.probe) return seg.spindleOn
+            if (!seg.rapid && seg.spindleOn) return false
+            if (seg.rapid && settings.ignoreRapidInMaterial) return false
+            val zEps = 0.02
+            if (min(seg.z0, seg.z1) >= map.zTop - zEps) return false
+
+            val horizLen = hypot(seg.x1 - seg.x0, seg.y1 - seg.y0)
+            // Pure vertical retract UP out of a cut hole/pocket/slot cannot hit a 2.5D heightmap
+            if (!seg.arc && horizLen < 1e-4 && seg.z1 > seg.z0 + 1e-5) return false
+
+            val rawRadius = max(0.0, seg.toolD * 0.5)
+            val cellMargin = min(rawRadius * 0.35, hypot(map.dx, map.dy) * 0.85)
+            val checkRadius = max(0.0, rawRadius - cellMargin)
+
+            if (seg.arc) {
+                val r = hypot(seg.x0 - seg.cx, seg.y0 - seg.cy)
+                val a0 = atan2(seg.y0 - seg.cy, seg.x0 - seg.cx)
+                var a1 = atan2(seg.y1 - seg.cy, seg.x1 - seg.cx)
+                if (abs(a1 - a0) < 1e-7) {
+                    a1 = a0 + if (!seg.cw) 2.0 * Math.PI else -2.0 * Math.PI
+                }
+                var da = a1 - a0
+                if (seg.cw) {
+                    while (da > 0) da -= 2.0 * Math.PI
+                } else {
+                    while (da < 0) da += 2.0 * Math.PI
+                }
+                val arcLen = abs(da) * r
+                val step = max(map.dx * 0.75, 0.25)
+                val n = max(4, min(512, ceil(arcLen / step).toInt() + 1))
+                for (i in 0..n) {
+                    val t = i.toDouble() / n
+                    val a = a0 + da * t
+                    val px = seg.cx + r * cos(a)
+                    val py = seg.cy + r * sin(a)
+                    val pz = seg.z0 + (seg.z1 - seg.z0) * t
+                    if (pz >= map.zTop - zEps) continue
+                    val hmax = map.maxHeightInDisc(px, py, checkRadius)
+                    if (pz < hmax - zEps) return true
+                }
+                return false
+            }
+
+            val step = max(map.dx * 0.75, 0.25)
+            val n = max(2, min(512, ceil(horizLen / step).toInt() + 1))
+            for (i in 0..n) {
+                val t = i.toDouble() / n
+                val px = seg.x0 + (seg.x1 - seg.x0) * t
+                val py = seg.y0 + (seg.y1 - seg.y0) * t
+                val pz = seg.z0 + (seg.z1 - seg.z0) * t
+                if (pz >= map.zTop - zEps) continue
+                val hmax = map.maxHeightInDisc(px, py, checkRadius)
+                if (pz < hmax - zEps) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        fun applyCutCpu(seg: Segment, map: HeightMap) {
+            if (seg.collision || !seg.spindleOn || seg.probe) return
             val radius = seg.toolD / 2.0
             if (seg.drill) {
-                hm.cutDrill(seg.x1, seg.y1, seg.z0, seg.z1, radius)
+                map.cutDrill(seg.x1, seg.y1, seg.z0, seg.z1, radius)
             } else if (seg.arc) {
                 val r = hypot(seg.x0 - seg.cx, seg.y0 - seg.cy)
                 val a0 = atan2(seg.y0 - seg.cy, seg.x0 - seg.cx)
@@ -214,9 +254,9 @@ class Simulator(
                 if (abs(a1 - a0) < 1e-7) {
                     a1 = a0 + if (!seg.cw) 2 * Math.PI else -2 * Math.PI
                 }
-                hm.cutArc(seg.cx, seg.cy, r, a0, a1, seg.z0, seg.z1, radius, seg.cw)
+                map.cutArc(seg.cx, seg.cy, r, a0, a1, seg.z0, seg.z1, radius, seg.cw)
             } else if (!seg.rapid) {
-                hm.cutLine(seg.x0, seg.y0, seg.z0, seg.x1, seg.y1, seg.z1, radius)
+                map.cutLine(seg.x0, seg.y0, seg.z0, seg.x1, seg.y1, seg.z1, radius)
             }
         }
 
@@ -234,8 +274,6 @@ class Simulator(
                 rapid = false, arc = true, cx = ccx, cy = ccy, cw = cw,
                 spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps
             )
-            checkCollision(seg)
-            applyCut(seg)
             segs.add(seg)
             val r = hypot(pos[0] - ccx, pos[1] - ccy)
             cutLen += abs(da) * r
@@ -307,10 +345,6 @@ class Simulator(
                     if (hasParam(p, "z")) g52Off[2] = n(p["z"])
                     return
                 }
-                "HOME_BASE" -> {
-                    pos[0] = 0.0; pos[1] = 0.0; pos[2] = 0.0
-                    return
-                }
             }
 
             val ct = curTool
@@ -338,8 +372,6 @@ class Simulator(
                         pos[0], pos[1], pos[2], nx, ny, nz, dia, col,
                         rapid = isRapid, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps
                     )
-                    checkCollision(seg)
-                    applyCut(seg)
                     segs.add(seg)
 
                     val dist = hypot(nx - pos[0], ny - pos[1])
@@ -363,31 +395,65 @@ class Simulator(
                     doArc(ccx, ccy, npos[0], npos[1], npos[2], m == "ARC_CW", dia, col, idx)
                     pos[0] = npos[0]; pos[1] = npos[1]; pos[2] = npos[2]
                 }
+                "HOME", "HOME2", "HOME_BASE" -> {
+                    // Emit real RAPID segments for parking/homing so collisions through the workpiece are caught
+                    val hasX = hasParam(p, "x")
+                    val hasY = hasParam(p, "y")
+                    val hasZ = hasParam(p, "z")
+                    val anySpecified = hasX || hasY || hasZ
+                    if (anySpecified) {
+                        val mid = resolve(p)
+                        if (hypot(mid[0] - pos[0], mid[1] - pos[1]) > 1e-6 || abs(mid[2] - pos[2]) > 1e-6) {
+                            segs.add(Segment(pos[0], pos[1], pos[2], mid[0], mid[1], mid[2], dia, col, rapid = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps))
+                            rapidLen += hypot(mid[0] - pos[0], mid[1] - pos[1])
+                            pos[0] = mid[0]; pos[1] = mid[1]; pos[2] = mid[2]
+                            updateBounds(mid[0], mid[1], mid[2])
+                        }
+                    }
+                    val homeZ = max(hm?.zTop ?: 0.0, 0.0)
+                    val hx = if (!anySpecified || hasX) 0.0 else pos[0]
+                    val hy = if (!anySpecified || hasY) 0.0 else pos[1]
+                    val hz = if (!anySpecified || hasZ) homeZ else pos[2]
+                    if (hypot(hx - pos[0], hy - pos[1]) > 1e-6 || abs(hz - pos[2]) > 1e-6) {
+                        segs.add(Segment(pos[0], pos[1], pos[2], hx, hy, hz, dia, col, rapid = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps))
+                        rapidLen += hypot(hx - pos[0], hy - pos[1])
+                        pos[0] = hx; pos[1] = hy; pos[2] = hz
+                        updateBounds(hx, hy, hz)
+                    }
+                }
                 "DRILL", "PECK", "CHIP", "BORE", "THREAD_R", "BORE_STD", "BORE_SPINDLE", "BORE_BACK", "BORE_MANUAL", "BORE_FINE" -> {
                     val hx = resolveAxis(p, "x", 0)
                     val hy = resolveAxis(p, "y", 1)
                     val hz = if (hasParam(p, "z")) resolveAxis(p, "z", 2) else (-5.0 * unitsScale + totalOff()[2])
+                    val hasR = hasParam(p, "r")
+                    val rPlane = if (hasR) resolveAxis(p, "r", 2) else pos[2]
 
-                    // rapid to hole location
-                    val segR = Segment(pos[0], pos[1], pos[2], hx, hy, pos[2], dia, col, rapid = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps)
-                    checkCollision(segR)
-                    segs.add(segR)
-                    rapidLen += hypot(hx - pos[0], hy - pos[1])
-                    pos[0] = hx; pos[1] = hy
+                    // Rapid horizontally to hole location at current height
+                    if (hypot(hx - pos[0], hy - pos[1]) > 1e-6) {
+                        val segR = Segment(pos[0], pos[1], pos[2], hx, hy, pos[2], dia, col, rapid = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps)
+                        segs.add(segR)
+                        rapidLen += hypot(hx - pos[0], hy - pos[1])
+                        pos[0] = hx; pos[1] = hy
+                    }
 
-                    // plunge drill
+                    // Rapid vertically to R-plane when provided
+                    if (hasR && abs(rPlane - pos[2]) > 1e-6) {
+                        val segToR = Segment(hx, hy, pos[2], hx, hy, rPlane, dia, col, rapid = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps)
+                        segs.add(segToR)
+                        rapidLen += abs(rPlane - pos[2])
+                        pos[2] = rPlane
+                    }
+
+                    // Plunge drill to target depth
                     val segD = Segment(hx, hy, pos[2], hx, hy, hz, dia, col, rapid = false, drill = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps)
-                    checkCollision(segD)
-                    applyCut(segD)
                     segs.add(segD)
                     cutLen += abs(hz - pos[2])
                     zMin = min(zMin, hz)
                     pos[2] = hz
 
-                    // retract to safe clear height
+                    // Vertical rapid retract out of the freshly drilled hole to safe clear height
                     val zClear = max(5.0, (hm?.zTop ?: 0.0) + 2.0)
                     val segU = Segment(hx, hy, hz, hx, hy, zClear, dia, col, rapid = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps)
-                    checkCollision(segU)
                     segs.add(segU)
                     rapidLen += abs(zClear - hz)
                     pos[2] = zClear
@@ -405,8 +471,6 @@ class Simulator(
                     while (curR <= capR + 1e-7) {
                         if (first) {
                             val segIn = Segment(cx, cy, pos[2], cx, cy, targetZ, dia, col, rapid = false, drill = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps)
-                            checkCollision(segIn)
-                            applyCut(segIn)
                             segs.add(segIn)
                             pos[2] = targetZ
                             first = false
@@ -424,9 +488,7 @@ class Simulator(
                 }
                 "PROBE" -> {
                     val npos = resolve(p)
-                    val seg = Segment(pos[0], pos[1], pos[2], npos[0], npos[1], npos[2], dia, col, rapid = false, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps)
-                    checkCollision(seg)
-                    applyCut(seg)
+                    val seg = Segment(pos[0], pos[1], pos[2], npos[0], npos[1], npos[2], dia, col, rapid = false, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps, probe = true)
                     segs.add(seg)
                     cutLen += hypot(npos[0] - pos[0], npos[1] - pos[1])
                     pos[0] = npos[0]; pos[1] = npos[1]; pos[2] = npos[2]
@@ -452,6 +514,46 @@ class Simulator(
             postInterp.run { c, _ -> onCmd(c, -1) }
         }
 
+        // Execute milling + collision analysis as a single GPU batch (with automatic CPU fallback)
+        var usedGpu = false
+        val tBatchStart = System.currentTimeMillis()
+        if (hm != null && segs.isNotEmpty()) {
+            val gpuRes = if (useGpuEngine) {
+                CncGpuEngine.executeBatch(
+                    xMin = hm.xMin,
+                    yMin = hm.yMin,
+                    xMax = hm.xMax,
+                    yMax = hm.yMax,
+                    zTop = hm.zTop,
+                    zBottom = hm.zBottom,
+                    nx = hm.nx,
+                    ny = hm.ny,
+                    segments = segs,
+                    checkCollisions = checkCollisions,
+                    ignoreRapidInMaterial = settings.ignoreRapidInMaterial
+                )
+            } else null
+
+            if (gpuRes != null) {
+                usedGpu = true
+                hm.applyGpuResult(gpuRes.heights, gpuRes.removedVolume, gpuRes.minZ)
+                for (i in segs.indices) {
+                    if (gpuRes.collisions[i]) {
+                        recordCollision(segs[i])
+                    }
+                }
+            } else {
+                for (seg in segs) {
+                    if (checkCollisionCpu(seg, hm)) {
+                        recordCollision(seg)
+                    } else {
+                        applyCutCpu(seg, hm)
+                    }
+                }
+            }
+        }
+        val computeTimeMs = System.currentTimeMillis() - tBatchStart
+
         val pad = max(maxX - minX, maxY - minY) * 0.08 + 5.0
         val bounds = Bounds3D(minX - pad, minY - pad, minZ - 2.0, maxX + pad, maxY + pad, maxZ + 10.0)
 
@@ -469,7 +571,9 @@ class Simulator(
             removedVolumeCm3 = (hm?.removedVolume ?: 0.0) / 1000.0,
             a = rot[0],
             b = rot[1],
-            c = rot[2]
+            c = rot[2],
+            usedGpu = usedGpu,
+            computeTimeMs = computeTimeMs
         )
 
         return TraceResult(segs, bounds, stats, hm, extraWarnings)
