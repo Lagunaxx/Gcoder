@@ -93,6 +93,7 @@ class Simulator(
         val pos = doubleArrayOf(0.0, 0.0, 0.0) // x, y, z
         val rot = doubleArrayOf(0.0, 0.0, 0.0) // a, b, c
         var curTool: Tool? = tools.values.firstOrNull()
+        var curFeed = 0.0
         var spindleOn = false
         var incremental = false
         var unitsScale = 1.0
@@ -160,6 +161,18 @@ class Simulator(
                 resolveAxis(p, "y", 1),
                 resolveAxis(p, "z", 2)
             )
+        }
+
+        fun resolveFeed(p: Map<String, Any>, updateModal: Boolean = true): Double {
+            if (hasParam(p, "f")) {
+                val fv = n(p["f"])
+                if (fv.isFinite() && fv > 0.0) {
+                    if (updateModal) curFeed = fv
+                    return fv
+                }
+            }
+            if (curFeed.isFinite() && curFeed > 0.0) return curFeed
+            return (curTool?.feed ?: 200.0).coerceAtLeast(1.0)
         }
 
         fun recordCollision(seg: Segment) {
@@ -260,7 +273,7 @@ class Simulator(
             }
         }
 
-        fun doArc(ccx: Double, ccy: Double, ex: Double, ey: Double, ez: Double, cw: Boolean, dia: Double, col: String, idx: Int) {
+        fun doArc(ccx: Double, ccy: Double, ex: Double, ey: Double, ez: Double, cw: Boolean, dia: Double, col: String, idx: Int, segFeed: Double) {
             val a0 = atan2(pos[1] - ccy, pos[0] - ccx)
             var a1 = atan2(ey - ccy, ex - ccx)
             var da = a1 - a0
@@ -272,7 +285,8 @@ class Simulator(
             val seg = Segment(
                 pos[0], pos[1], pos[2], ex, ey, ez, dia, col,
                 rapid = false, arc = true, cx = ccx, cy = ccy, cw = cw,
-                spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps
+                spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps,
+                feed = segFeed
             )
             segs.add(seg)
             val r = hypot(pos[0] - ccx, pos[1] - ccy)
@@ -368,9 +382,11 @@ class Simulator(
                     if (hasParam(p, "c")) rot[2] = n(p["c"])
 
                     val isRapid = (m == "RAPID" || m == "MACHINE")
+                    val segFeed = if (isRapid) RAPID_FEED_MM_MIN else resolveFeed(p)
                     val seg = Segment(
                         pos[0], pos[1], pos[2], nx, ny, nz, dia, col,
-                        rapid = isRapid, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps
+                        rapid = isRapid, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps,
+                        feed = segFeed
                     )
                     segs.add(seg)
 
@@ -386,13 +402,14 @@ class Simulator(
                 }
                 "ARC_CW", "ARC_CCW" -> {
                     val npos = resolve(p)
+                    val segFeed = resolveFeed(p)
                     val ccx = if (hasParam(p, "i")) pos[0] + n(p["i"]) * unitsScale
                         else if (hasParam(p, "cx")) n(p["cx"]) * unitsScale + totalOff()[0]
                         else pos[0]
                     val ccy = if (hasParam(p, "j")) pos[1] + n(p["j"]) * unitsScale
                         else if (hasParam(p, "cy")) n(p["cy"]) * unitsScale + totalOff()[1]
                         else pos[1]
-                    doArc(ccx, ccy, npos[0], npos[1], npos[2], m == "ARC_CW", dia, col, idx)
+                    doArc(ccx, ccy, npos[0], npos[1], npos[2], m == "ARC_CW", dia, col, idx, segFeed)
                     pos[0] = npos[0]; pos[1] = npos[1]; pos[2] = npos[2]
                 }
                 "HOME", "HOME2", "HOME_BASE" -> {
@@ -404,7 +421,7 @@ class Simulator(
                     if (anySpecified) {
                         val mid = resolve(p)
                         if (hypot(mid[0] - pos[0], mid[1] - pos[1]) > 1e-6 || abs(mid[2] - pos[2]) > 1e-6) {
-                            segs.add(Segment(pos[0], pos[1], pos[2], mid[0], mid[1], mid[2], dia, col, rapid = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps))
+                            segs.add(Segment(pos[0], pos[1], pos[2], mid[0], mid[1], mid[2], dia, col, rapid = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps, feed = RAPID_FEED_MM_MIN))
                             rapidLen += hypot(mid[0] - pos[0], mid[1] - pos[1])
                             pos[0] = mid[0]; pos[1] = mid[1]; pos[2] = mid[2]
                             updateBounds(mid[0], mid[1], mid[2])
@@ -415,7 +432,7 @@ class Simulator(
                     val hy = if (!anySpecified || hasY) 0.0 else pos[1]
                     val hz = if (!anySpecified || hasZ) homeZ else pos[2]
                     if (hypot(hx - pos[0], hy - pos[1]) > 1e-6 || abs(hz - pos[2]) > 1e-6) {
-                        segs.add(Segment(pos[0], pos[1], pos[2], hx, hy, hz, dia, col, rapid = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps))
+                        segs.add(Segment(pos[0], pos[1], pos[2], hx, hy, hz, dia, col, rapid = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps, feed = RAPID_FEED_MM_MIN))
                         rapidLen += hypot(hx - pos[0], hy - pos[1])
                         pos[0] = hx; pos[1] = hy; pos[2] = hz
                         updateBounds(hx, hy, hz)
@@ -427,10 +444,11 @@ class Simulator(
                     val hz = if (hasParam(p, "z")) resolveAxis(p, "z", 2) else (-5.0 * unitsScale + totalOff()[2])
                     val hasR = hasParam(p, "r")
                     val rPlane = if (hasR) resolveAxis(p, "r", 2) else pos[2]
+                    val drillFeed = resolveFeed(p)
 
                     // Rapid horizontally to hole location at current height
                     if (hypot(hx - pos[0], hy - pos[1]) > 1e-6) {
-                        val segR = Segment(pos[0], pos[1], pos[2], hx, hy, pos[2], dia, col, rapid = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps)
+                        val segR = Segment(pos[0], pos[1], pos[2], hx, hy, pos[2], dia, col, rapid = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps, feed = RAPID_FEED_MM_MIN)
                         segs.add(segR)
                         rapidLen += hypot(hx - pos[0], hy - pos[1])
                         pos[0] = hx; pos[1] = hy
@@ -438,14 +456,14 @@ class Simulator(
 
                     // Rapid vertically to R-plane when provided
                     if (hasR && abs(rPlane - pos[2]) > 1e-6) {
-                        val segToR = Segment(hx, hy, pos[2], hx, hy, rPlane, dia, col, rapid = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps)
+                        val segToR = Segment(hx, hy, pos[2], hx, hy, rPlane, dia, col, rapid = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps, feed = RAPID_FEED_MM_MIN)
                         segs.add(segToR)
                         rapidLen += abs(rPlane - pos[2])
                         pos[2] = rPlane
                     }
 
                     // Plunge drill to target depth
-                    val segD = Segment(hx, hy, pos[2], hx, hy, hz, dia, col, rapid = false, drill = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps)
+                    val segD = Segment(hx, hy, pos[2], hx, hy, hz, dia, col, rapid = false, drill = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps, feed = drillFeed)
                     segs.add(segD)
                     cutLen += abs(hz - pos[2])
                     zMin = min(zMin, hz)
@@ -453,7 +471,7 @@ class Simulator(
 
                     // Vertical rapid retract out of the freshly drilled hole to safe clear height
                     val zClear = max(5.0, (hm?.zTop ?: 0.0) + 2.0)
-                    val segU = Segment(hx, hy, hz, hx, hy, zClear, dia, col, rapid = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps)
+                    val segU = Segment(hx, hy, hz, hx, hy, zClear, dia, col, rapid = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps, feed = RAPID_FEED_MM_MIN)
                     segs.add(segU)
                     rapidLen += abs(zClear - hz)
                     pos[2] = zClear
@@ -463,6 +481,7 @@ class Simulator(
                     val cw = (m == "POCKET_CW")
                     val capR = n(p["i"] ?: 10.0)
                     val targetZ = n(p["z"] ?: -2.0)
+                    val pocketFeed = resolveFeed(p)
                     val cx = pos[0]; val cy = pos[1]
                     val step = max(dia * 0.5, 0.5)
                     var curR = dia * 0.5
@@ -470,14 +489,14 @@ class Simulator(
 
                     while (curR <= capR + 1e-7) {
                         if (first) {
-                            val segIn = Segment(cx, cy, pos[2], cx, cy, targetZ, dia, col, rapid = false, drill = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps)
+                            val segIn = Segment(cx, cy, pos[2], cx, cy, targetZ, dia, col, rapid = false, drill = true, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps, feed = pocketFeed)
                             segs.add(segIn)
                             pos[2] = targetZ
                             first = false
                         }
-                        doArc(cx, cy, cx + curR, cy, targetZ, cw, dia, col, idx)
+                        doArc(cx, cy, cx + curR, cy, targetZ, cw, dia, col, idx, pocketFeed)
                         if (curR + step <= capR + 1e-7) {
-                            doArc(cx, cy, cx + curR + step, cy, targetZ, cw, dia, col, idx)
+                            doArc(cx, cy, cx + curR + step, cy, targetZ, cw, dia, col, idx, pocketFeed)
                         }
                         curR += step
                     }
@@ -488,7 +507,8 @@ class Simulator(
                 }
                 "PROBE" -> {
                     val npos = resolve(p)
-                    val seg = Segment(pos[0], pos[1], pos[2], npos[0], npos[1], npos[2], dia, col, rapid = false, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps, probe = true)
+                    val probeFeed = resolveFeed(p)
+                    val seg = Segment(pos[0], pos[1], pos[2], npos[0], npos[1], npos[2], dia, col, rapid = false, spindleOn = spindleOn, cmdIndex = idx, executedIndex = executedSteps, probe = true, feed = probeFeed)
                     segs.add(seg)
                     cutLen += hypot(npos[0] - pos[0], npos[1] - pos[1])
                     pos[0] = npos[0]; pos[1] = npos[1]; pos[2] = npos[2]
@@ -557,8 +577,10 @@ class Simulator(
         val pad = max(maxX - minX, maxY - minY) * 0.08 + 5.0
         val bounds = Bounds3D(minX - pad, minY - pad, minZ - 2.0, maxX + pad, maxY + pad, maxZ + 10.0)
 
-        val feedRate = (curTool?.feed ?: 200.0).coerceAtLeast(10.0)
-        val estTime = (cutLen / feedRate) + (rapidLen / 1500.0)
+        val estTime = segs.sumOf { s ->
+            val len = s.lengthMm()
+            if (len <= 0.0) 0.0 else len / s.effectiveFeedMmPerMin(RAPID_FEED_MM_MIN).coerceAtLeast(1.0)
+        }
 
         val stats = SimulationStats(
             cutLen = cutLen,
@@ -577,5 +599,9 @@ class Simulator(
         )
 
         return TraceResult(segs, bounds, stats, hm, extraWarnings)
+    }
+
+    companion object {
+        const val RAPID_FEED_MM_MIN = 1500.0
     }
 }

@@ -26,7 +26,27 @@ class MeshChunk(
     val triIndexBuffer: ShortBuffer,
     val triIndexCount: Int,
     val wireIndexBuffer: ShortBuffer?,
-    val wireIndexCount: Int
+    val wireIndexCount: Int,
+    val rowStart: Int = 0,
+    val rowEnd: Int = 0
+)
+
+class ChunkRowPatch(
+    val chunkIndex: Int,
+    val rowOffsetInChunk: Int,
+    val rowCount: Int,
+    val vertexBuffer: FloatBuffer,
+    val byteSize: Int
+)
+
+class WorkpiecePatch(
+    val chunkPatches: List<ChunkRowPatch>,
+    val sideVertexBuffer: FloatBuffer?,
+    val sideVertexCount: Int,
+    val nx: Int,
+    val ny: Int,
+    val baseId: Long,
+    val heightMapVersion: Long
 )
 
 class WorkpieceMesh(
@@ -36,7 +56,10 @@ class WorkpieceMesh(
     val heightMapRef: HeightMap,
     val heightMapVersion: Long,
     val hasWireframe: Boolean,
-    val stockColorArgb: Int
+    val stockColorArgb: Int,
+    val nx: Int = heightMapRef.nx,
+    val ny: Int = heightMapRef.ny,
+    val baseId: Long = 0L
 ) {
     val totalTriangles: Int
         get() = chunks.sumOf { it.triIndexCount / 3 } + sideVertexCount / 3
@@ -87,15 +110,30 @@ object CncMeshBuilder {
     private fun greenF(argb: Int): Float = ((argb ushr 8) and 0xFF) / 255f
     private fun blueF(argb: Int): Float = (argb and 0xFF) / 255f
 
-    /**
-     * Builds a watertight, smoothly lit GPU mesh (top surface chunks + edge side walls + bottom cap)
-     * from [hm]. Runs safely on a background thread with zero OpenGL calls.
-     */
-    fun buildWorkpieceMesh(
+    /** Deterministic X-row ranges per GPU chunk so dirty patches align exactly with uploaded VBOs. */
+    fun computeChunkRanges(nx: Int, ny: Int): List<IntRange> {
+        if (nx <= 1 || ny <= 0) return emptyList()
+        val maxRowsPerChunk = max(2, MAX_CHUNK_VERTS / ny)
+        val ranges = mutableListOf<IntRange>()
+        var rowStart = 0
+        while (rowStart < nx - 1) {
+            val rowEnd = min(nx - 1, rowStart + maxRowsPerChunk - 1)
+            ranges.add(rowStart..rowEnd)
+            if (rowEnd >= nx - 1) break
+            rowStart = rowEnd
+        }
+        return ranges
+    }
+
+    private fun writeVertexRows(
         hm: HeightMap,
-        stock: Stock,
-        includeWireframe: Boolean
-    ): WorkpieceMesh {
+        baseR: Float,
+        baseG: Float,
+        baseB: Float,
+        rowStart: Int,
+        rowEnd: Int,
+        outBuf: FloatBuffer
+    ) {
         val nx = hm.nx
         val ny = hm.ny
         val heights = hm.heights
@@ -112,88 +150,183 @@ object CncMeshBuilder {
         val stepY = if (ny > 1) h / (ny - 1) else h
         val invStepX = if (stepX > 1e-6f) 1f / stepX else 0f
         val invStepY = if (stepY > 1e-6f) 1f / stepY else 0f
+        val cutEps = 0.015f
 
+        for (ix in rowStart..rowEnd) {
+            val px = xMin + ix * stepX
+            val ixL = if (ix > 0) ix - 1 else 0
+            val ixR = if (ix < nx - 1) ix + 1 else nx - 1
+            val scaleDx = invStepX / (ixR - ixL).coerceAtLeast(1)
+            val rowOff = ix * ny
+            val rowL = ixL * ny
+            val rowR = ixR * ny
+
+            for (iy in 0 until ny) {
+                val py = yMin + iy * stepY
+                val z = heights[rowOff + iy]
+
+                val iyD = if (iy > 0) iy - 1 else 0
+                val iyU = if (iy < ny - 1) iy + 1 else ny - 1
+                val scaleDy = invStepY / (iyU - iyD).coerceAtLeast(1)
+
+                val dzdx = (heights[rowR + iy] - heights[rowL + iy]) * scaleDx
+                val dzdy = (heights[rowOff + iyU] - heights[rowOff + iyD]) * scaleDy
+
+                var nrmX = -dzdx
+                var nrmY = -dzdy
+                var nrmZ = 1f
+                val invLen = 1f / sqrt(nrmX * nrmX + nrmY * nrmY + 1f)
+                nrmX *= invLen
+                nrmY *= invLen
+                nrmZ *= invLen
+
+                val cr: Float
+                val cg: Float
+                val cb: Float
+                if (z >= zTop - cutEps && nrmZ > 0.995f) {
+                    cr = baseR
+                    cg = baseG
+                    cb = baseB
+                } else {
+                    val depthFrac = ((zTop - z) * invZSpan).coerceIn(0f, 1f)
+                    val slopeFactor = (1f - nrmZ).coerceIn(0f, 1f)
+                    val floorR = 0.84f - depthFrac * 0.36f
+                    val floorG = 0.88f - depthFrac * 0.28f
+                    val floorB = 0.94f - depthFrac * 0.14f
+                    cr = floorR * (1f - slopeFactor * 0.28f) + 0.35f * (slopeFactor * 0.28f)
+                    cg = floorG * (1f - slopeFactor * 0.16f) + 0.62f * (slopeFactor * 0.16f)
+                    cb = floorB * (1f - slopeFactor * 0.05f) + 0.86f * (slopeFactor * 0.05f)
+                }
+
+                outBuf.put(px); outBuf.put(py); outBuf.put(z)
+                outBuf.put(nrmX); outBuf.put(nrmY); outBuf.put(nrmZ)
+                outBuf.put(cr); outBuf.put(cg); outBuf.put(cb)
+            }
+        }
+    }
+
+    private fun buildSideWallsBuffer(
+        hm: HeightMap,
+        baseR: Float,
+        baseG: Float,
+        baseB: Float
+    ): Pair<FloatBuffer, Int> {
+        val nx = hm.nx
+        val ny = hm.ny
+        val heights = hm.heights
+        val xMin = hm.xMin.toFloat()
+        val yMin = hm.yMin.toFloat()
+        val w = hm.w.toFloat()
+        val h = hm.h.toFloat()
+        val zBot = hm.zBottom.toFloat()
+        val stepX = if (nx > 1) w / (nx - 1) else w
+        val stepY = if (ny > 1) h / (ny - 1) else h
+
+        val sideQuads = 2 * (nx - 1) + 2 * (ny - 1) + 1
+        val sideVertCount = sideQuads * 6
+        val sideBuf = directFloatBuffer(sideVertCount * SURFACE_STRIDE_FLOATS)
+        val sideR = baseR * 0.72f
+        val sideG = baseG * 0.74f
+        val sideB = baseB * 0.80f
+
+        fun emitSideQuad(
+            ax: Float, ay: Float, azTop: Float,
+            bx: Float, by: Float, bzTop: Float,
+            nrmX: Float, nrmY: Float
+        ) {
+            fun v(x: Float, y: Float, z: Float) {
+                sideBuf.put(x); sideBuf.put(y); sideBuf.put(z)
+                sideBuf.put(nrmX); sideBuf.put(nrmY); sideBuf.put(0f)
+                sideBuf.put(sideR); sideBuf.put(sideG); sideBuf.put(sideB)
+            }
+            v(ax, ay, zBot); v(bx, by, zBot); v(bx, by, bzTop)
+            v(ax, ay, zBot); v(bx, by, bzTop); v(ax, ay, azTop)
+        }
+
+        for (ix in 0 until nx - 1) {
+            emitSideQuad(
+                xMin + ix * stepX, yMin, heights[ix * ny],
+                xMin + (ix + 1) * stepX, yMin, heights[(ix + 1) * ny],
+                0f, -1f
+            )
+        }
+        val yMax = yMin + h
+        for (ix in 0 until nx - 1) {
+            emitSideQuad(
+                xMin + (ix + 1) * stepX, yMax, heights[(ix + 1) * ny + (ny - 1)],
+                xMin + ix * stepX, yMax, heights[ix * ny + (ny - 1)],
+                0f, 1f
+            )
+        }
+        for (iy in 0 until ny - 1) {
+            emitSideQuad(
+                xMin, yMin + (iy + 1) * stepY, heights[iy + 1],
+                xMin, yMin + iy * stepY, heights[iy],
+                -1f, 0f
+            )
+        }
+        val xMax = xMin + w
+        val lastRow = (nx - 1) * ny
+        for (iy in 0 until ny - 1) {
+            emitSideQuad(
+                xMax, yMin + iy * stepY, heights[lastRow + iy],
+                xMax, yMin + (iy + 1) * stepY, heights[lastRow + iy + 1],
+                1f, 0f
+            )
+        }
+
+        val botR = baseR * 0.45f
+        val botG = baseG * 0.48f
+        val botB = baseB * 0.56f
+        fun botV(x: Float, y: Float) {
+            sideBuf.put(x); sideBuf.put(y); sideBuf.put(zBot)
+            sideBuf.put(0f); sideBuf.put(0f); sideBuf.put(-1f)
+            sideBuf.put(botR); sideBuf.put(botG); sideBuf.put(botB)
+        }
+        botV(xMin, yMin); botV(xMin, yMax); botV(xMax, yMax)
+        botV(xMin, yMin); botV(xMax, yMax); botV(xMax, yMin)
+        sideBuf.position(0)
+        return Pair(sideBuf, sideVertCount)
+    }
+
+    /**
+     * Builds a watertight, smoothly lit GPU mesh (top surface chunks + edge side walls + bottom cap)
+     * from [hm]. Runs safely on a background thread with zero OpenGL calls.
+     */
+    fun buildWorkpieceMesh(
+        hm: HeightMap,
+        stock: Stock,
+        includeWireframe: Boolean,
+        baseId: Long = 0L
+    ): WorkpieceMesh {
+        val nx = hm.nx
+        val ny = hm.ny
+        val heights = hm.heights
+        val zTop = hm.zTop.toFloat()
         val stockArgb = parseColorRgb(stock.color, 0xFF6B81B3.toInt())
         val baseR = redF(stockArgb)
         val baseG = greenF(stockArgb)
         val baseB = blueF(stockArgb)
 
-        // Chunk heightmap along X rows so each chunk fits inside GL_UNSIGNED_SHORT (<= 65,000 verts)
-        val maxRowsPerChunk = max(2, MAX_CHUNK_VERTS / ny)
+        val ranges = computeChunkRanges(nx, ny)
         val chunks = mutableListOf<MeshChunk>()
+        val uncutWireStep = max(1, max(nx, ny) / 36)
+        val cutEps = 0.015f
 
-        var rowStart = 0
-        while (rowStart < nx - 1) {
-            val rowEnd = min(nx - 1, rowStart + maxRowsPerChunk - 1)
+        for (range in ranges) {
+            val rowStart = range.first
+            val rowEnd = range.last
             val rows = rowEnd - rowStart + 1
             val vertCount = rows * ny
             val quadCount = (rows - 1) * (ny - 1)
 
             val vBuf = directFloatBuffer(vertCount * SURFACE_STRIDE_FLOATS)
             val tBuf = directShortBuffer(quadCount * 6)
-            val uncutWireStep = max(1, max(nx, ny) / 36)
-
-            // Temporary wireframe collector only when WIREFRAME mode is active
             val wireList = if (includeWireframe) ShortArray(quadCount * 4) else null
             var wireWrite = 0
 
-            val cutEps = 0.015f
-            for (ix in rowStart..rowEnd) {
-                val px = xMin + ix * stepX
-                val ixL = if (ix > 0) ix - 1 else 0
-                val ixR = if (ix < nx - 1) ix + 1 else nx - 1
-                val scaleDx = invStepX / (ixR - ixL).coerceAtLeast(1)
-                val rowOff = ix * ny
-                val rowL = ixL * ny
-                val rowR = ixR * ny
+            writeVertexRows(hm, baseR, baseG, baseB, rowStart, rowEnd, vBuf)
 
-                for (iy in 0 until ny) {
-                    val py = yMin + iy * stepY
-                    val z = heights[rowOff + iy]
-
-                    val iyD = if (iy > 0) iy - 1 else 0
-                    val iyU = if (iy < ny - 1) iy + 1 else ny - 1
-                    val scaleDy = invStepY / (iyU - iyD).coerceAtLeast(1)
-
-                    val dzdx = (heights[rowR + iy] - heights[rowL + iy]) * scaleDx
-                    val dzdy = (heights[rowOff + iyU] - heights[rowOff + iyD]) * scaleDy
-
-                    var nrmX = -dzdx
-                    var nrmY = -dzdy
-                    var nrmZ = 1f
-                    val invLen = 1f / sqrt(nrmX * nrmX + nrmY * nrmY + 1f)
-                    nrmX *= invLen
-                    nrmY *= invLen
-                    nrmZ *= invLen
-
-                    val cr: Float
-                    val cg: Float
-                    val cb: Float
-                    if (z >= zTop - cutEps && nrmZ > 0.995f) {
-                        // Raw uncut top stock surface
-                        cr = baseR
-                        cg = baseG
-                        cb = baseB
-                    } else {
-                        // Machined aluminum/steel surface shaded by depth + wall slope
-                        val depthFrac = ((zTop - z) * invZSpan).coerceIn(0f, 1f)
-                        val slopeFactor = (1f - nrmZ).coerceIn(0f, 1f)
-                        val floorR = 0.84f - depthFrac * 0.36f
-                        val floorG = 0.88f - depthFrac * 0.28f
-                        val floorB = 0.94f - depthFrac * 0.14f
-                        // Slightly cooler cyan-steel contrast on steep vertical pocket walls
-                        cr = floorR * (1f - slopeFactor * 0.28f) + 0.35f * (slopeFactor * 0.28f)
-                        cg = floorG * (1f - slopeFactor * 0.16f) + 0.62f * (slopeFactor * 0.16f)
-                        cb = floorB * (1f - slopeFactor * 0.05f) + 0.86f * (slopeFactor * 0.05f)
-                    }
-
-                    vBuf.put(px); vBuf.put(py); vBuf.put(z)
-                    vBuf.put(nrmX); vBuf.put(nrmY); vBuf.put(nrmZ)
-                    vBuf.put(cr); vBuf.put(cg); vBuf.put(cb)
-                }
-            }
-
-            // Build triangle indices (CCW facing +Z) and optional clean wireframe indices
             for (r in 0 until rows - 1) {
                 val ix = rowStart + r
                 val row0 = r * ny
@@ -207,7 +340,6 @@ object CncMeshBuilder {
                     val i11 = (row1 + iy + 1).toShort()
                     val i01 = (row0 + iy + 1).toShort()
 
-                    // Split quad along shorter-delta diagonal for cleaner circular pockets & ramps
                     val z00 = heights[hmRow0 + iy]
                     val z10 = heights[hmRow1 + iy]
                     val z11 = heights[hmRow1 + iy + 1]
@@ -257,84 +389,14 @@ object CncMeshBuilder {
                     triIndexBuffer = tBuf,
                     triIndexCount = quadCount * 6,
                     wireIndexBuffer = wBuf,
-                    wireIndexCount = wireWrite
+                    wireIndexCount = wireWrite,
+                    rowStart = rowStart,
+                    rowEnd = rowEnd
                 )
             )
-
-            if (rowEnd >= nx - 1) break
-            rowStart = rowEnd
         }
 
-        // Build solid vertical perimeter side walls + bottom face (6 verts per quad)
-        val sideQuads = 2 * (nx - 1) + 2 * (ny - 1) + 1 // +1 bottom cap quad
-        val sideVertCount = sideQuads * 6
-        val sideBuf = directFloatBuffer(sideVertCount * SURFACE_STRIDE_FLOATS)
-        val sideR = baseR * 0.72f
-        val sideG = baseG * 0.74f
-        val sideB = baseB * 0.80f
-
-        fun emitSideQuad(
-            ax: Float, ay: Float, azTop: Float,
-            bx: Float, by: Float, bzTop: Float,
-            nrmX: Float, nrmY: Float
-        ) {
-            fun v(x: Float, y: Float, z: Float) {
-                sideBuf.put(x); sideBuf.put(y); sideBuf.put(z)
-                sideBuf.put(nrmX); sideBuf.put(nrmY); sideBuf.put(0f)
-                sideBuf.put(sideR); sideBuf.put(sideG); sideBuf.put(sideB)
-            }
-            v(ax, ay, zBot); v(bx, by, zBot); v(bx, by, bzTop)
-            v(ax, ay, zBot); v(bx, by, bzTop); v(ax, ay, azTop)
-        }
-
-        // Front wall (y = yMin, normal = 0, -1, 0)
-        for (ix in 0 until nx - 1) {
-            emitSideQuad(
-                xMin + ix * stepX, yMin, heights[ix * ny],
-                xMin + (ix + 1) * stepX, yMin, heights[(ix + 1) * ny],
-                0f, -1f
-            )
-        }
-        // Back wall (y = yMin + h, normal = 0, +1, 0)
-        val yMax = yMin + h
-        for (ix in 0 until nx - 1) {
-            emitSideQuad(
-                xMin + (ix + 1) * stepX, yMax, heights[(ix + 1) * ny + (ny - 1)],
-                xMin + ix * stepX, yMax, heights[ix * ny + (ny - 1)],
-                0f, 1f
-            )
-        }
-        // Left wall (x = xMin, normal = -1, 0, 0)
-        for (iy in 0 until ny - 1) {
-            emitSideQuad(
-                xMin, yMin + (iy + 1) * stepY, heights[iy + 1],
-                xMin, yMin + iy * stepY, heights[iy],
-                -1f, 0f
-            )
-        }
-        // Right wall (x = xMin + w, normal = +1, 0, 0)
-        val xMax = xMin + w
-        val lastRow = (nx - 1) * ny
-        for (iy in 0 until ny - 1) {
-            emitSideQuad(
-                xMax, yMin + iy * stepY, heights[lastRow + iy],
-                xMax, yMin + (iy + 1) * stepY, heights[lastRow + iy + 1],
-                1f, 0f
-            )
-        }
-
-        // Bottom cap (normal = 0, 0, -1)
-        val botR = baseR * 0.45f
-        val botG = baseG * 0.48f
-        val botB = baseB * 0.56f
-        fun botV(x: Float, y: Float) {
-            sideBuf.put(x); sideBuf.put(y); sideBuf.put(zBot)
-            sideBuf.put(0f); sideBuf.put(0f); sideBuf.put(-1f)
-            sideBuf.put(botR); sideBuf.put(botG); sideBuf.put(botB)
-        }
-        botV(xMin, yMin); botV(xMin, yMax); botV(xMax, yMax)
-        botV(xMin, yMin); botV(xMax, yMax); botV(xMax, yMin)
-        sideBuf.position(0)
+        val (sideBuf, sideVertCount) = buildSideWallsBuffer(hm, baseR, baseG, baseB)
 
         return WorkpieceMesh(
             chunks = chunks,
@@ -343,8 +405,141 @@ object CncMeshBuilder {
             heightMapRef = hm,
             heightMapVersion = hm.version,
             hasWireframe = includeWireframe,
-            stockColorArgb = stockArgb
+            stockColorArgb = stockArgb,
+            nx = nx,
+            ny = ny,
+            baseId = baseId
         )
+    }
+
+    /**
+     * Builds minimal dirty-row VBO patches covering [dirty] (expanded ±1 X row for exact normals)
+     * plus rebuilt side walls only if the cut touched the workpiece perimeter.
+     */
+    fun buildDirtyPatches(
+        hm: HeightMap,
+        stock: Stock,
+        dirty: HeightMap.DirtyRect,
+        baseId: Long
+    ): WorkpiecePatch {
+        val nx = hm.nx
+        val ny = hm.ny
+        val stockArgb = parseColorRgb(stock.color, 0xFF6B81B3.toInt())
+        val baseR = redF(stockArgb)
+        val baseG = greenF(stockArgb)
+        val baseB = blueF(stockArgb)
+
+        val r0 = (dirty.minIx - 1).coerceIn(0, nx - 1)
+        val r1 = (dirty.maxIx + 1).coerceIn(0, nx - 1)
+        val ranges = computeChunkRanges(nx, ny)
+        val patches = mutableListOf<ChunkRowPatch>()
+
+        for (cIdx in ranges.indices) {
+            val range = ranges[cIdx]
+            val ovStart = max(range.first, r0)
+            val ovEnd = min(range.last, r1)
+            if (ovStart > ovEnd) continue
+
+            val rowCount = ovEnd - ovStart + 1
+            val floatCount = rowCount * ny * SURFACE_STRIDE_FLOATS
+            val buf = directFloatBuffer(floatCount)
+            writeVertexRows(hm, baseR, baseG, baseB, ovStart, ovEnd, buf)
+            buf.position(0)
+            patches.add(
+                ChunkRowPatch(
+                    chunkIndex = cIdx,
+                    rowOffsetInChunk = ovStart - range.first,
+                    rowCount = rowCount,
+                    vertexBuffer = buf,
+                    byteSize = floatCount * 4
+                )
+            )
+        }
+
+        val touchesEdge = dirty.minIx == 0 || dirty.maxIx == nx - 1 ||
+            dirty.minIy == 0 || dirty.maxIy == ny - 1
+        val sidePair = if (touchesEdge) buildSideWallsBuffer(hm, baseR, baseG, baseB) else null
+
+        return WorkpiecePatch(
+            chunkPatches = patches,
+            sideVertexBuffer = sidePair?.first,
+            sideVertexCount = sidePair?.second ?: 0,
+            nx = nx,
+            ny = ny,
+            baseId = baseId,
+            heightMapVersion = hm.version
+        )
+    }
+
+    /** Builds a lightweight live GL_LINES tail from the start of [seg] up to progress [t] in 0..1. */
+    fun buildActiveSegmentTail(seg: Segment, t: Double): SimpleLineMesh? {
+        val u = t.coerceIn(0.0, 1.0)
+        if (u <= 1e-4) return null
+
+        val argb = if (seg.collision) {
+            0xFFEF4444.toInt()
+        } else if (seg.rapid) {
+            0xFF38BDF8.toInt()
+        } else {
+            parseColorRgb(seg.toolColor, 0xFF4ADE80.toInt())
+        }
+        val r = redF(argb)
+        val g = greenF(argb)
+        val b = blueF(argb)
+
+        val floats = mutableListOf<Float>()
+        fun emit(x: Double, y: Double, z: Double) {
+            if (!x.isFinite() || !y.isFinite() || !z.isFinite()) return
+            floats.add(x.toFloat()); floats.add(y.toFloat()); floats.add(z.toFloat())
+            floats.add(r); floats.add(g); floats.add(b)
+        }
+
+        when {
+            seg.rapid -> {
+                val dx = seg.x1 - seg.x0
+                val dy = seg.y1 - seg.y0
+                val dz = seg.z1 - seg.z0
+                val len = sqrt(dx * dx + dy * dy + dz * dz)
+                if (len <= 1e-4) return null
+                val dashes = (len / 3.0).toInt().coerceIn(1, 40)
+                val inv = 1.0 / dashes
+                for (k in 0 until dashes) {
+                    val t0 = k * inv
+                    if (t0 >= u) break
+                    val t1 = min(u, (k + 0.55) * inv)
+                    if (t1 <= t0) continue
+                    emit(seg.x0 + dx * t0, seg.y0 + dy * t0, seg.z0 + dz * t0)
+                    emit(seg.x0 + dx * t1, seg.y0 + dy * t1, seg.z0 + dz * t1)
+                }
+            }
+            seg.arc -> {
+                val info = seg.arcAngles() ?: return null
+                val (rad, a0, da) = info
+                val n = max(1, ceil(24.0 * u).toInt())
+                var px = seg.x0; var py = seg.y0; var pz = seg.z0
+                for (k in 1..n) {
+                    val f = (k.toDouble() / n) * u
+                    val a = a0 + da * f
+                    val cx = seg.cx + rad * cos(a)
+                    val cy = seg.cy + rad * sin(a)
+                    val cz = seg.z0 + (seg.z1 - seg.z0) * f
+                    emit(px, py, pz)
+                    emit(cx, cy, cz)
+                    px = cx; py = cy; pz = cz
+                }
+            }
+            else -> {
+                val p = seg.pointAt(u)
+                emit(seg.x0, seg.y0, seg.z0)
+                emit(p.first, p.second, p.third)
+            }
+        }
+
+        if (floats.isEmpty()) return null
+        val buf = directFloatBuffer(floats.size)
+        for (f in floats) buf.put(f)
+        buf.position(0)
+        return SimpleLineMesh(buf, floats.size / LINE_STRIDE_FLOATS)
     }
 
     /**

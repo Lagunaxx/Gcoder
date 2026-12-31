@@ -12,6 +12,10 @@ import com.example.core.GCodeGenerator
 import com.example.core.GCodeParser
 import com.example.model.*
 import com.example.sim.Simulator
+import com.example.ui.components.gl.CncMeshBuilder
+import com.example.ui.components.gl.CncPlaybackBridge
+import com.example.ui.components.gl.CutterPose
+import com.example.ui.components.gl.LiveCutterHud
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -47,18 +51,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val functions = MutableStateFlow<List<FunctionDef>>(CommandsDef.buildSeedFunctions())
 
-    val preamble = MutableStateFlow<List<Command>>(listOf(
-        Command("UNITS_MM"),
-        Command("ABS"),
-        Command("PLANE_XY")
-    ))
+    val preamble = MutableStateFlow<List<Command>>(defaultPreambleCommands())
 
-    val postamble = MutableStateFlow<List<Command>>(listOf(
-        Command("SPIN", mapOf("on" to 0)),
-        Command("COOL", mapOf("on" to 0)),
-        Command("RAPID", mapOf("z" to 20.0)),
-        Command("END")
-    ))
+    val postamble = MutableStateFlow<List<Command>>(defaultPostambleCommands())
 
     val settings = MutableStateFlow(SimSettings())
 
@@ -92,8 +87,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Selection & Playback
     val selectedCommandIndex = MutableStateFlow(0)
     val currentStepIndex = MutableStateFlow(0)
+    val currentStepT = MutableStateFlow(1.0)
     val isPlaying = MutableStateFlow(false)
     val speedMultiplier = MutableStateFlow(1.0f)
+    val liveCutterHud = MutableStateFlow<LiveCutterHud?>(null)
+    val playbackBridge = CncPlaybackBridge()
 
     private var lastGlineToCmd: Map<Int, Int> = emptyMap()
     private var lastCmdToGLines: Map<Int, List<Int>> = emptyMap()
@@ -104,9 +102,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var publishUseA: Boolean = true
     private var lastPublishedHmVersion: Long = -1L
     private var incrementalStep: Int = -1
+    private var incrementalStepT: Double = 1.0
+    private var incrementalCutT: Double = 1.0
     private var incrementalSegsRef: List<Segment>? = null
     private var incrementalStock: Stock? = null
     private var incrementalVoxelXy: Double = -1.0
+    private var workpieceBaseIdCounter: Long = 1L
+    private var activeWorkpieceBaseId: Long = 0L
     private var pendingPlaybackStep: Int? = null
     private var playbackJob: Job? = null
     private var simulationJob: Job? = null
@@ -391,6 +393,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun buildCutterPose(seg: Segment, stepIdx: Int, stepT: Double): CutterPose {
+        val (px, py, pz) = seg.pointAt(stepT)
+        val tail = if (stepT < 0.999 && settings.value.showToolpath) {
+            CncMeshBuilder.buildActiveSegmentTail(seg, stepT)
+        } else {
+            null
+        }
+        return CutterPose(
+            visible = settings.value.showToolpath,
+            x = px.toFloat(),
+            y = py.toFloat(),
+            z = pz.toFloat(),
+            radius = (seg.toolD * 0.5).toFloat().coerceAtLeast(0.4f),
+            height = 12f,
+            activeStepIndex = stepIdx,
+            activeStepT = stepT.toFloat(),
+            activeTail = tail
+        )
+    }
+
+    private fun buildLiveHud(seg: Segment, stepIdx: Int, stepT: Double): LiveCutterHud {
+        val (px, py, pz) = seg.pointAt(stepT)
+        return LiveCutterHud(
+            x = px,
+            y = py,
+            z = pz,
+            toolD = seg.toolD,
+            feedMmPerMin = seg.effectiveFeedMmPerMin(Simulator.RAPID_FEED_MM_MIN),
+            isRapid = seg.rapid,
+            isDrill = seg.drill,
+            stepIndex = stepIdx,
+            stepT = stepT
+        )
+    }
+
+    private fun currentVoxelParams(): Pair<Double, Double> {
+        val curSettings = settings.value
+        val minToolD = tools.value.filter { it.diameter > 0 }.minOfOrNull { it.diameter } ?: 3.0
+        val vxy = if (curSettings.autoVoxelXy) {
+            kotlin.math.max(minToolD / 3.0, 0.05)
+        } else {
+            kotlin.math.max(curSettings.voxelXy, 0.05)
+        }
+        val vz = kotlin.math.max(curSettings.voxelZ, 0.2)
+        return Pair(vxy, vz)
+    }
+
     // Playback controls
     fun togglePlayPause() {
         if (isPlaying.value) {
@@ -401,53 +450,306 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startPlayback() {
-        val total = simulationSegments.value.size
-        if (total == 0) return
-        if (currentStepIndex.value >= total - 1) {
-            currentStepIndex.value = 0
-            updateHeightMapForStep(0)
-        }
-        isPlaying.value = true
+        val segs = simulationSegments.value
+        if (segs.isEmpty()) return
+        val st = stock.value
+        val (curVoxelXy, curVoxelZ) = currentVoxelParams()
+
+        // Cancel any queued discrete step rebuild so playback owns the workpiece VBOs cleanly
+        pendingPlaybackStep = null
+        stepSimJob?.cancel()
+        stepSimJob = null
+
         playbackJob?.cancel()
+        isPlaying.value = true
+
         playbackJob = viewModelScope.launch {
-            while (isPlaying.value && currentStepIndex.value < simulationSegments.value.size - 1) {
-                val delayMs = (50f / speedMultiplier.value).toLong().coerceAtLeast(10L)
-                delay(delayMs)
-                val nextStep = currentStepIndex.value + 1
-                currentStepIndex.value = nextStep
-                updateHeightMapForStep(nextStep)
+            val resumingMidSeg = incrementalHeightMap != null &&
+                incrementalSegsRef === segs &&
+                incrementalStock == st &&
+                incrementalVoxelXy == curVoxelXy &&
+                incrementalStep in segs.indices &&
+                incrementalStep == currentStepIndex.value &&
+                incrementalStepT in 0.0..0.999 &&
+                currentStepT.value < 0.999
+
+            var segIdx: Int
+            var segT: Double
+            var cutT: Double
+            val workHm: com.example.sim.HeightMap
+            val baseId: Long
+
+            if (resumingMidSeg) {
+                workHm = incrementalHeightMap!!
+                segIdx = incrementalStep
+                segT = incrementalStepT
+                cutT = incrementalCutT
+                baseId = activeWorkpieceBaseId
+                if (!playbackBridge.isDrivingWorkpiece) {
+                    val includeWire = settings.value.shadingMode == ShadingMode.WIREFRAME
+                    val newBase = ++workpieceBaseIdCounter
+                    val baseMesh = withContext(Dispatchers.Default) {
+                        CncMeshBuilder.buildWorkpieceMesh(workHm, st, includeWire, baseId = newBase)
+                    }
+                    activeWorkpieceBaseId = newBase
+                    playbackBridge.emitBase(baseMesh, buildCutterPose(segs[segIdx], segIdx, segT))
+                }
+            } else {
+                val curIdx = currentStepIndex.value.coerceIn(0, segs.size - 1)
+                val restartFromBeginning = curIdx >= segs.size - 1
+                val preCutLastIdx: Int
+                if (restartFromBeginning || curIdx == 0) {
+                    preCutLastIdx = -1
+                    segIdx = 0
+                    segT = 0.0
+                    cutT = 0.0
+                } else {
+                    preCutLastIdx = curIdx
+                    segIdx = curIdx + 1
+                    segT = 0.0
+                    cutT = 0.0
+                }
+
+                val newBase = ++workpieceBaseIdCounter
+                val includeWire = settings.value.shadingMode == ShadingMode.WIREFRAME
+                val initPair = withContext(Dispatchers.Default) {
+                    val b = st.bounds()
+                    val hm = com.example.sim.HeightMap(
+                        b[0], b[1], b[2], b[3], b[4], b[5],
+                        voxelXy = curVoxelXy,
+                        voxelZ = curVoxelZ
+                    )
+                    if (preCutLastIdx >= 0) {
+                        for (i in 0..preCutLastIdx) {
+                            hm.cutSegmentSlice(segs[i], 0.0, 1.0)
+                        }
+                    }
+                    hm.clearDirty()
+                    val baseMesh = CncMeshBuilder.buildWorkpieceMesh(hm, st, includeWire, baseId = newBase)
+                    Pair(hm, baseMesh)
+                }
+
+                workHm = initPair.first
+                activeWorkpieceBaseId = newBase
+                incrementalHeightMap = workHm
+                incrementalSegsRef = segs
+                incrementalStock = st
+                incrementalVoxelXy = curVoxelXy
+                incrementalStep = segIdx
+                incrementalStepT = segT
+                incrementalCutT = cutT
+                currentStepIndex.value = segIdx
+                currentStepT.value = segT
+
+                val initialPose = buildCutterPose(segs[segIdx], segIdx, segT)
+                liveCutterHud.value = buildLiveHud(segs[segIdx], segIdx, segT)
+                playbackBridge.emitBase(initPair.second, initialPose)
+                baseId = newBase
             }
-            isPlaying.value = false
+
+            var lastFrameNanos = System.nanoTime()
+            var lastHudUpdateNanos = 0L
+            var finished = false
+
+            while (isPlaying.value && !finished) {
+                delay(16L)
+                if (!isPlaying.value) break
+
+                val nowNanos = System.nanoTime()
+                val dtMs = ((nowNanos - lastFrameNanos) / 1_000_000.0).coerceIn(1.0, 100.0)
+                lastFrameNanos = nowNanos
+
+                val mult = speedMultiplier.value.toDouble().coerceAtLeast(0.1)
+                val cutStepDiam = settings.value.cutStepInDiameters.coerceIn(0.1, 10.0)
+                val activeBaseId = activeWorkpieceBaseId
+
+                val stepOut = withContext(Dispatchers.Default) {
+                    var remainingDistMm = 0.0
+                    val firstSeg = segs[segIdx]
+                    val initialSpeed = firstSeg.effectiveFeedMmPerMin(Simulator.RAPID_FEED_MM_MIN) * mult
+                    remainingDistMm = (initialSpeed / 60_000.0) * dtMs
+                    var timeBudgetMs = dtMs
+
+                    var iterGuard = 0
+                    while (timeBudgetMs > 0.0 && iterGuard++ < 64 && segIdx < segs.size) {
+                        val s = segs[segIdx]
+                        val segLen = s.lengthMm()
+                        val segSpeedMmPerMin = s.effectiveFeedMmPerMin(Simulator.RAPID_FEED_MM_MIN) * mult
+                        val mmPerMs = segSpeedMmPerMin / 60_000.0
+                        val canCut = s.spindleOn && !s.collision && !s.probe && !s.rapid
+                        val cutThresholdMm = kotlin.math.max(s.toolD * cutStepDiam, 0.05)
+
+                        if (segLen <= 1e-5 || mmPerMs <= 1e-8) {
+                            if (canCut && cutT < 1.0) {
+                                workHm.cutSegmentSlice(s, cutT, 1.0)
+                            }
+                            if (segIdx >= segs.size - 1) {
+                                segT = 1.0
+                                cutT = 1.0
+                                finished = true
+                                break
+                            }
+                            segIdx++
+                            segT = 0.0
+                            cutT = 0.0
+                            continue
+                        }
+
+                        val distThisSeg = mmPerMs * timeBudgetMs
+                        val remainingOnSeg = (1.0 - segT) * segLen
+                        val newT: Double
+                        if (distThisSeg >= remainingOnSeg) {
+                            newT = 1.0
+                            timeBudgetMs -= remainingOnSeg / mmPerMs
+                        } else {
+                            newT = (segT + distThisSeg / segLen).coerceIn(0.0, 1.0)
+                            timeBudgetMs = 0.0
+                        }
+                        // keep remainingDistMm updated for debugging clarity
+                        remainingDistMm = mmPerMs * timeBudgetMs
+
+                        if (canCut) {
+                            val uncutDistMm = (newT - cutT) * segLen
+                            if (uncutDistMm >= cutThresholdMm || newT >= 1.0) {
+                                workHm.cutSegmentSlice(s, cutT, newT)
+                                cutT = newT
+                            }
+                        } else {
+                            cutT = newT
+                        }
+
+                        segT = newT
+                        if (newT >= 1.0) {
+                            if (segIdx >= segs.size - 1) {
+                                finished = true
+                                break
+                            }
+                            segIdx++
+                            segT = 0.0
+                            cutT = 0.0
+                        }
+                    }
+
+                    val dirty = workHm.consumeDirty()
+                    val patch = dirty?.let {
+                        CncMeshBuilder.buildDirtyPatches(workHm, st, it, baseId = activeBaseId)
+                    }
+                    val curSeg = segs[segIdx]
+                    val pose = buildCutterPose(curSeg, segIdx, segT)
+                    Pair(patch, pose)
+                }
+
+                incrementalStep = segIdx
+                incrementalStepT = segT
+                incrementalCutT = cutT
+
+                if (outOfDateBase(activeBaseId, baseId)) break
+
+                if (stepOut.first != null) {
+                    playbackBridge.emitPatch(stepOut.first, stepOut.second)
+                } else {
+                    playbackBridge.emitCutter(stepOut.second)
+                }
+
+                currentStepIndex.value = segIdx
+                currentStepT.value = segT
+
+                if (finished || nowNanos - lastHudUpdateNanos >= 60_000_000L) {
+                    lastHudUpdateNanos = nowNanos
+                    liveCutterHud.value = buildLiveHud(segs[segIdx], segIdx, segT)
+                }
+            }
+
+            if (finished) {
+                isPlaying.value = false
+                currentStepIndex.value = maxOf(0, segs.size - 1)
+                currentStepT.value = 1.0
+                incrementalStep = maxOf(0, segs.size - 1)
+                incrementalStepT = 1.0
+                incrementalCutT = 1.0
+                liveCutterHud.value = null
+                // Sync final authoritative heightMap snapshot (also refreshes wireframe indices cleanly)
+                playbackBridge.isDrivingWorkpiece = false
+                lastPublishedHmVersion = fullHeightMap?.version ?: -1L
+                heightMap.value = fullHeightMap
+            }
         }
     }
 
+    private fun outOfDateBase(expected: Long, current: Long): Boolean = expected != activeWorkpieceBaseId && current != activeWorkpieceBaseId
+
     fun pausePlayback() {
+        val wasPlaying = isPlaying.value
         isPlaying.value = false
         playbackJob?.cancel()
+        playbackJob = null
+
+        val segs = simulationSegments.value
+        val workHm = incrementalHeightMap
+        val st = stock.value
+        if (wasPlaying && workHm != null && playbackBridge.isDrivingWorkpiece &&
+            incrementalSegsRef === segs && incrementalStep in segs.indices
+        ) {
+            val s = segs[incrementalStep]
+            val segT = incrementalStepT
+            val cutT = incrementalCutT
+            val baseId = activeWorkpieceBaseId
+            val needsFlush = s.spindleOn && !s.collision && !s.probe && !s.rapid && segT > cutT
+            if (needsFlush) {
+                workHm.cutSegmentSlice(s, cutT, segT)
+                incrementalCutT = segT
+                val dirty = workHm.consumeDirty()
+                val patch = dirty?.let { CncMeshBuilder.buildDirtyPatches(workHm, st, it, baseId) }
+                playbackBridge.emitPatch(patch, buildCutterPose(s, incrementalStep, segT))
+            } else {
+                playbackBridge.emitCutter(buildCutterPose(s, incrementalStep, segT))
+            }
+            liveCutterHud.value = buildLiveHud(s, incrementalStep, segT)
+        }
     }
 
     fun setStepIndex(step: Int) {
         pausePlayback()
         val total = simulationSegments.value.size
         val targetStep = step.coerceIn(0, maxOf(0, total - 1))
+        playbackBridge.isDrivingWorkpiece = false
+        liveCutterHud.value = null
         currentStepIndex.value = targetStep
+        currentStepT.value = 1.0
+        incrementalStepT = 1.0
+        incrementalCutT = 1.0
         updateHeightMapForStep(targetStep)
     }
 
     fun rewind() {
         pausePlayback()
+        playbackBridge.isDrivingWorkpiece = false
+        liveCutterHud.value = null
         currentStepIndex.value = 0
+        currentStepT.value = 0.0
+        incrementalStepT = 0.0
+        incrementalCutT = 0.0
         updateHeightMapForStep(0)
     }
 
     fun fastForward() {
         pausePlayback()
+        playbackBridge.isDrivingWorkpiece = false
+        liveCutterHud.value = null
         val total = simulationSegments.value.size
-        currentStepIndex.value = maxOf(0, total - 1)
+        val lastIdx = maxOf(0, total - 1)
+        currentStepIndex.value = lastIdx
+        currentStepT.value = 1.0
+        incrementalStep = lastIdx
+        incrementalStepT = 1.0
+        incrementalCutT = 1.0
+        lastPublishedHmVersion = fullHeightMap?.version ?: -1L
         heightMap.value = fullHeightMap
     }
 
     private fun resetIncrementalHeightMap() {
+        playbackBridge.isDrivingWorkpiece = false
+        liveCutterHud.value = null
         pendingPlaybackStep = null
         stepSimJob?.cancel()
         stepSimJob = null
@@ -456,9 +758,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         publishHmB = null
         lastPublishedHmVersion = -1L
         incrementalStep = -1
+        incrementalStepT = 1.0
+        incrementalCutT = 1.0
         incrementalSegsRef = null
         incrementalStock = null
         incrementalVoxelXy = -1.0
+        activeWorkpieceBaseId = 0L
     }
 
     private fun updateHeightMapForStep(step: Int) {
@@ -639,17 +944,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         simulateFromCurrentGCode()
     }
 
+    // Preamble / Postamble (marks G-code outdated until user translates)
+    fun updatePreamble(list: List<Command>) {
+        preamble.value = list.map { it.copy(params = LinkedHashMap(it.params)) }
+        markPseudocodeDirty()
+    }
+
+    fun updatePostamble(list: List<Command>) {
+        postamble.value = list.map { it.copy(params = LinkedHashMap(it.params)) }
+        markPseudocodeDirty()
+    }
+
     // Settings
     fun updateSettings(st: SimSettings) {
         val prev = settings.value
-        settings.value = st
-        if (prev.unrollLoops != st.unrollLoops) {
+        val normalized = st.copy(cutStepInDiameters = st.cutStepInDiameters.coerceIn(0.1, 10.0))
+        settings.value = normalized
+        if (prev.shadingMode != normalized.shadingMode && playbackBridge.isDrivingWorkpiece && !isPlaying.value) {
+            // Ensure wireframe lines refresh accurately when toggled while paused mid-playback
+            val snap = incrementalHeightMap?.copy()
+            playbackBridge.isDrivingWorkpiece = false
+            if (snap != null) {
+                lastPublishedHmVersion = snap.version
+                heightMap.value = snap
+            }
+        }
+        if (prev.unrollLoops != normalized.unrollLoops) {
             markPseudocodeDirty()
-        } else if (prev.voxelXy != st.voxelXy ||
-            prev.voxelZ != st.voxelZ ||
-            prev.autoVoxelXy != st.autoVoxelXy ||
-            prev.ignoreRapidInMaterial != st.ignoreRapidInMaterial ||
-            prev.stepLimit != st.stepLimit
+        } else if (prev.voxelXy != normalized.voxelXy ||
+            prev.voxelZ != normalized.voxelZ ||
+            prev.autoVoxelXy != normalized.autoVoxelXy ||
+            prev.ignoreRapidInMaterial != normalized.ignoreRapidInMaterial ||
+            prev.stepLimit != normalized.stepLimit
         ) {
             simulateFromCurrentGCode()
         }
@@ -921,6 +1247,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             put("ignoreRapidInMaterial", cfg.ignoreRapidInMaterial)
             put("unrollLoops", cfg.unrollLoops)
             put("stepLimit", cfg.stepLimit)
+            put("cutStepInDiameters", cfg.cutStepInDiameters)
         })
 
         val gArr = JSONArray()
@@ -1013,7 +1340,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     rapidDash = sObj.optBoolean("rapidDash", true),
                     ignoreRapidInMaterial = sObj.optBoolean("ignoreRapidInMaterial", false),
                     unrollLoops = sObj.optBoolean("unrollLoops", false),
-                    stepLimit = sObj.optInt("stepLimit", 0)
+                    stepLimit = sObj.optInt("stepLimit", 0),
+                    cutStepInDiameters = sObj.optDouble("cutStepInDiameters", 1.0).coerceIn(0.1, 10.0)
                 )
             }
 
@@ -1028,8 +1356,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             refreshEvaluatedVarsPreview()
             stock.value = newStock
             commands.value = newCmds
-            if (newPreamble.isNotEmpty()) preamble.value = newPreamble
-            if (newPostamble.isNotEmpty()) postamble.value = newPostamble
+            if (root.has("preamble")) preamble.value = newPreamble
+            if (root.has("postamble")) postamble.value = newPostamble
             if (newFunctions.isNotEmpty()) {
                 val merged = functions.value.toMutableList()
                 for (fn in newFunctions) {
@@ -1239,5 +1567,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         isGCodeOutdated.value = false
         simulateFromCurrentGCode(extraWarnings = parseRes.warnings)
         return Pair(parseRes.commands.size, parseRes.warnings.size)
+    }
+
+    companion object {
+        fun defaultPreambleCommands(): List<Command> = listOf(
+            Command("UNITS_MM"),
+            Command("ABS"),
+            Command("PLANE_XY")
+        )
+
+        fun defaultPostambleCommands(): List<Command> = listOf(
+            Command("SPIN", mapOf("on" to 0)),
+            Command("COOL", mapOf("on" to 0)),
+            Command("RAPID", mapOf("z" to 20.0)),
+            Command("END")
+        )
     }
 }

@@ -14,6 +14,18 @@ import kotlin.math.max
  * Hardware-accelerated OpenGL ES 2.0 renderer for CNC heightmap milling, toolpaths, and 3D cutter.
  * Renders 180,000+ triangles smoothly at 60 FPS using chunked VBOs/IBOs and Blinn-Phong lighting.
  */
+data class CutterPose(
+    val visible: Boolean,
+    val x: Float = 0f,
+    val y: Float = 0f,
+    val z: Float = 0f,
+    val radius: Float = 1.5f,
+    val height: Float = 12f,
+    val activeStepIndex: Int = 0,
+    val activeStepT: Float = 1f,
+    val activeTail: SimpleLineMesh? = null
+)
+
 class CncGLRenderer : GLSurfaceView.Renderer {
 
     private class GpuChunk(
@@ -21,7 +33,10 @@ class CncGLRenderer : GLSurfaceView.Renderer {
         val triIbo: Int,
         val triIndexCount: Int,
         val wireIbo: Int,
-        val wireIndexCount: Int
+        val wireIndexCount: Int,
+        val rowStart: Int,
+        val rowEnd: Int,
+        val ny: Int
     )
 
     // Preallocated matrices — zero GC allocations in onDrawFrame
@@ -52,12 +67,19 @@ class CncGLRenderer : GLSurfaceView.Renderer {
 
     // GPU Buffer Handles
     private var gpuChunks: List<GpuChunk> = emptyList()
+    private var workpieceNx = 0
+    private var workpieceNy = 0
+    private var workpieceBaseId = -1L
     private var sideVbo = 0
     private var sideVertCount = 0
 
     private var toolpathVbo = 0
     private var toolpathVertCount = 0
     private var toolpathStepEnds: IntArray = IntArray(0)
+
+    private var activeTailVbo = 0
+    private var activeTailVertCount = 0
+    private var activeTailCapacityBytes = 0
 
     private var gridVbo = 0
     private var gridVertCount = 0
@@ -74,6 +96,8 @@ class CncGLRenderer : GLSurfaceView.Renderer {
     // Thread-safe pending uploads from background threads
     private val lock = Any()
     private var pendingWorkpiece: WorkpieceMesh? = null
+    private val pendingPatches = ArrayDeque<WorkpiecePatch>()
+    private var pendingCutterPose: CutterPose? = null
     private var pendingToolpath: ToolpathMesh? = null
     private var pendingGrid: SimpleLineMesh? = null
     private var pendingOutline: SimpleLineMesh? = null
@@ -82,7 +106,7 @@ class CncGLRenderer : GLSurfaceView.Renderer {
     private var clearToolpath = false
     private var clearOutline = false
 
-    // Render state updated from Compose
+    // Render state updated from Compose or atomic playback commits
     @Volatile var azimuth: Float = -35f
     @Volatile var elevation: Float = 32f
     @Volatile var zoom: Float = 1.0f
@@ -93,6 +117,7 @@ class CncGLRenderer : GLSurfaceView.Renderer {
     @Volatile var shadingMode: ShadingMode = ShadingMode.SOLID
     @Volatile var transparency: Float = 0.45f
     @Volatile var activeStepIndex: Int = 0
+    @Volatile var activeStepT: Float = 1.0f
     @Volatile var sceneBounds: Bounds3D = Bounds3D()
     @Volatile var hasCutter: Boolean = false
     @Volatile var cutterX: Float = 0f
@@ -104,7 +129,35 @@ class CncGLRenderer : GLSurfaceView.Renderer {
     fun submitWorkpiece(mesh: WorkpieceMesh?) {
         synchronized(lock) {
             pendingWorkpiece = mesh
+            pendingPatches.clear()
             clearWorkpiece = (mesh == null)
+        }
+    }
+
+    /** Atomically commits a new base workpiece mesh and initial cutter pose in the same GL frame. */
+    fun submitWorkpieceAndCutter(mesh: WorkpieceMesh, pose: CutterPose) {
+        synchronized(lock) {
+            pendingWorkpiece = mesh
+            pendingPatches.clear()
+            clearWorkpiece = false
+            pendingCutterPose = pose
+        }
+    }
+
+    /** Atomically commits a dirty-strip VBO patch and exact matching cutter pose in the same GL frame. */
+    fun submitWorkpiecePatchAndCutter(patch: WorkpiecePatch?, pose: CutterPose) {
+        synchronized(lock) {
+            if (patch != null) {
+                pendingPatches.addLast(patch)
+            }
+            pendingCutterPose = pose
+        }
+    }
+
+    /** Updates live cutter pose & growing toolpath tail without rebuilding the workpiece mesh. */
+    fun submitCutterPose(pose: CutterPose) {
+        synchronized(lock) {
+            pendingCutterPose = pose
         }
     }
 
@@ -152,8 +205,10 @@ class CncGLRenderer : GLSurfaceView.Renderer {
 
         // Reset handles in case EGL context was lost & recreated
         gpuChunks = emptyList()
+        workpieceNx = 0; workpieceNy = 0; workpieceBaseId = -1L
         sideVbo = 0; sideVertCount = 0
         toolpathVbo = 0; toolpathVertCount = 0
+        activeTailVbo = 0; activeTailVertCount = 0; activeTailCapacityBytes = 0
         gridVbo = 0; gridVertCount = 0
         stockOutlineVbo = 0; stockOutlineVertCount = 0
         axesVbo = 0; axesVertCount = 0
@@ -171,6 +226,8 @@ class CncGLRenderer : GLSurfaceView.Renderer {
 
     private fun drainPendingUploads() {
         val wp: WorkpieceMesh?
+        val patches: List<WorkpiecePatch>
+        val pose: CutterPose?
         val tp: ToolpathMesh?
         val gr: SimpleLineMesh?
         val ol: SimpleLineMesh?
@@ -181,6 +238,8 @@ class CncGLRenderer : GLSurfaceView.Renderer {
 
         synchronized(lock) {
             wp = pendingWorkpiece; pendingWorkpiece = null
+            patches = if (pendingPatches.isEmpty()) emptyList() else pendingPatches.toList().also { pendingPatches.clear() }
+            pose = pendingCutterPose; pendingCutterPose = null
             tp = pendingToolpath; pendingToolpath = null
             gr = pendingGrid; pendingGrid = null
             ol = pendingOutline; pendingOutline = null
@@ -195,16 +254,99 @@ class CncGLRenderer : GLSurfaceView.Renderer {
             if (wp != null) {
                 val uploaded = mutableListOf<GpuChunk>()
                 for (c in wp.chunks) {
-                    val vbo = uploadFloatVbo(c.vertexBuffer, c.vertexCount * SURFACE_STRIDE_BYTES)
+                    val vbo = uploadFloatVbo(
+                        c.vertexBuffer,
+                        c.vertexCount * SURFACE_STRIDE_BYTES,
+                        GLES20.GL_DYNAMIC_DRAW
+                    )
                     val triIbo = uploadShortIbo(c.triIndexBuffer, c.triIndexCount * 2)
                     val wireIbo = if (c.wireIndexBuffer != null && c.wireIndexCount > 0) {
                         uploadShortIbo(c.wireIndexBuffer, c.wireIndexCount * 2)
                     } else 0
-                    uploaded.add(GpuChunk(vbo, triIbo, c.triIndexCount, wireIbo, c.wireIndexCount))
+                    uploaded.add(
+                        GpuChunk(
+                            vbo = vbo,
+                            triIbo = triIbo,
+                            triIndexCount = c.triIndexCount,
+                            wireIbo = wireIbo,
+                            wireIndexCount = c.wireIndexCount,
+                            rowStart = c.rowStart,
+                            rowEnd = c.rowEnd,
+                            ny = wp.ny
+                        )
+                    )
                 }
                 gpuChunks = uploaded
-                sideVbo = uploadFloatVbo(wp.sideVertexBuffer, wp.sideVertexCount * SURFACE_STRIDE_BYTES)
+                workpieceNx = wp.nx
+                workpieceNy = wp.ny
+                workpieceBaseId = wp.baseId
+                sideVbo = uploadFloatVbo(wp.sideVertexBuffer, wp.sideVertexCount * SURFACE_STRIDE_BYTES, GLES20.GL_DYNAMIC_DRAW)
                 sideVertCount = wp.sideVertexCount
+            }
+        }
+
+        // Apply incremental dirty-strip patches directly onto existing GPU VBOs via glBufferSubData
+        if (patches.isNotEmpty() && gpuChunks.isNotEmpty()) {
+            for (patch in patches) {
+                if (patch.baseId != workpieceBaseId || patch.nx != workpieceNx || patch.ny != workpieceNy) {
+                    continue
+                }
+                for (cp in patch.chunkPatches) {
+                    if (cp.chunkIndex !in gpuChunks.indices) continue
+                    val chunk = gpuChunks[cp.chunkIndex]
+                    val byteOffset = cp.rowOffsetInChunk * chunk.ny * SURFACE_STRIDE_BYTES
+                    GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, chunk.vbo)
+                    cp.vertexBuffer.position(0)
+                    GLES20.glBufferSubData(GLES20.GL_ARRAY_BUFFER, byteOffset, cp.byteSize, cp.vertexBuffer)
+                }
+                GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+                if (patch.sideVertexBuffer != null && patch.sideVertexCount > 0 && sideVbo != 0) {
+                    val sideBytes = patch.sideVertexCount * SURFACE_STRIDE_BYTES
+                    GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, sideVbo)
+                    patch.sideVertexBuffer.position(0)
+                    if (patch.sideVertexCount == sideVertCount) {
+                        GLES20.glBufferSubData(GLES20.GL_ARRAY_BUFFER, 0, sideBytes, patch.sideVertexBuffer)
+                    } else {
+                        GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, sideBytes, patch.sideVertexBuffer, GLES20.GL_DYNAMIC_DRAW)
+                        sideVertCount = patch.sideVertexCount
+                    }
+                    GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+                }
+            }
+        }
+
+        if (pose != null) {
+            hasCutter = pose.visible
+            cutterX = pose.x
+            cutterY = pose.y
+            cutterZ = pose.z
+            cutterRadius = pose.radius
+            cutterHeight = pose.height
+            activeStepIndex = pose.activeStepIndex
+            activeStepT = pose.activeStepT
+            val tail = pose.activeTail
+            if (tail != null && tail.vertexCount > 0) {
+                val byteSize = tail.vertexCount * LINE_STRIDE_BYTES
+                if (activeTailVbo == 0) {
+                    val ids = IntArray(1)
+                    GLES20.glGenBuffers(1, ids, 0)
+                    activeTailVbo = ids[0]
+                    activeTailCapacityBytes = 0
+                }
+                GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, activeTailVbo)
+                tail.vertexBuffer.position(0)
+                if (byteSize <= activeTailCapacityBytes) {
+                    GLES20.glBufferSubData(GLES20.GL_ARRAY_BUFFER, 0, byteSize, tail.vertexBuffer)
+                } else {
+                    val newCap = max(byteSize, 1024)
+                    GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, newCap, null, GLES20.GL_DYNAMIC_DRAW)
+                    GLES20.glBufferSubData(GLES20.GL_ARRAY_BUFFER, 0, byteSize, tail.vertexBuffer)
+                    activeTailCapacityBytes = newCap
+                }
+                GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+                activeTailVertCount = tail.vertexCount
+            } else {
+                activeTailVertCount = 0
             }
         }
 
@@ -254,6 +396,9 @@ class CncGLRenderer : GLSurfaceView.Renderer {
             if (c.wireIbo != 0) deleteBuffer(c.wireIbo)
         }
         gpuChunks = emptyList()
+        workpieceNx = 0
+        workpieceNy = 0
+        workpieceBaseId = -1L
         if (sideVbo != 0) {
             deleteBuffer(sideVbo)
             sideVbo = 0
@@ -335,15 +480,26 @@ class CncGLRenderer : GLSurfaceView.Renderer {
             drawLines(stockOutlineVbo, stockOutlineVertCount, mvpMatrix, 1.2f, if (mode == ShadingMode.WIREFRAME) 0.9f else 0.45f)
         }
 
-        // 4. Toolpath lines (drawn up to activeStepIndex with zero CPU rebuild!)
+        // 4. Toolpath lines (completed steps up to activeStepIndex - 1 + growing live segment tail!)
         if (showToolpath && toolpathVbo != 0 && toolpathVertCount > 0) {
-            val drawCount = if (toolpathStepEnds.isNotEmpty() && activeStepIndex in toolpathStepEnds.indices) {
-                toolpathStepEnds[activeStepIndex].coerceIn(0, toolpathVertCount)
+            val partial = activeStepT < 0.999f
+            val drawCount = if (toolpathStepEnds.isNotEmpty()) {
+                when {
+                    partial && activeStepIndex <= 0 -> 0
+                    partial && activeStepIndex in toolpathStepEnds.indices ->
+                        toolpathStepEnds[activeStepIndex - 1].coerceIn(0, toolpathVertCount)
+                    activeStepIndex in toolpathStepEnds.indices ->
+                        toolpathStepEnds[activeStepIndex].coerceIn(0, toolpathVertCount)
+                    else -> toolpathVertCount
+                }
             } else {
                 toolpathVertCount
             }
             if (drawCount > 0) {
                 drawLines(toolpathVbo, drawCount, mvpMatrix, 2.8f, 1.0f)
+            }
+            if (partial && activeTailVbo != 0 && activeTailVertCount > 0) {
+                drawLines(activeTailVbo, activeTailVertCount, mvpMatrix, 2.8f, 1.0f)
             }
         }
 
@@ -456,12 +612,16 @@ class CncGLRenderer : GLSurfaceView.Renderer {
         }
     }
 
-    private fun uploadFloatVbo(buffer: java.nio.FloatBuffer, byteSize: Int): Int {
+    private fun uploadFloatVbo(
+        buffer: java.nio.FloatBuffer,
+        byteSize: Int,
+        usage: Int = GLES20.GL_STATIC_DRAW
+    ): Int {
         val ids = IntArray(1)
         GLES20.glGenBuffers(1, ids, 0)
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, ids[0])
         buffer.position(0)
-        GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, byteSize, buffer, GLES20.GL_STATIC_DRAW)
+        GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, byteSize, buffer, usage)
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
         return ids[0]
     }

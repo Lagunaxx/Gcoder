@@ -62,6 +62,8 @@ fun MainScreen(viewModel: MainViewModel) {
 
     val selectedCmdIndex by viewModel.selectedCommandIndex.collectAsState()
     val currentStepIndex by viewModel.currentStepIndex.collectAsState()
+    val currentStepT by viewModel.currentStepT.collectAsState()
+    val liveCutterHud by viewModel.liveCutterHud.collectAsState()
     val isPlaying by viewModel.isPlaying.collectAsState()
     val speedMultiplier by viewModel.speedMultiplier.collectAsState()
     val currentProjectName by viewModel.currentProjectName.collectAsState()
@@ -86,6 +88,8 @@ fun MainScreen(viewModel: MainViewModel) {
     var showHelpDialog by remember { mutableStateOf(false) }
     var showGCodeImportDialog by remember { mutableStateOf(false) }
     var showGridSettingsDialog by remember { mutableStateOf(false) }
+    var showPreambleDialog by remember { mutableStateOf(false) }
+    var showPostambleDialog by remember { mutableStateOf(false) }
 
     // Function dialogs & SAF export target state
     var showLoadFunctionDialog by remember { mutableStateOf(false) }
@@ -339,6 +343,10 @@ fun MainScreen(viewModel: MainViewModel) {
                                 bounds = bounds,
                                 heightMap = heightMap,
                                 currentStepIndex = currentStepIndex,
+                                currentStepT = currentStepT,
+                                liveCutterHud = liveCutterHud,
+                                playbackBridge = viewModel.playbackBridge,
+                                isPlaying = isPlaying,
                                 gridSizeMm = settings.voxelXy,
                                 cameraState = cameraState,
                                 showToolpath = settings.showToolpath,
@@ -445,7 +453,9 @@ fun MainScreen(viewModel: MainViewModel) {
                                 },
                                 onImportFunctions = onImportFunctionsPick,
                                 onExportFunction = onExportFunctionPick,
-                                onExportLibrary = onExportLibraryPick
+                                onExportLibrary = onExportLibraryPick,
+                                onEditPreamble = { showPreambleDialog = true },
+                                onEditPostamble = { showPostambleDialog = true }
                             )
                         }
                     }
@@ -470,6 +480,10 @@ fun MainScreen(viewModel: MainViewModel) {
                                 bounds = bounds,
                                 heightMap = heightMap,
                                 currentStepIndex = currentStepIndex,
+                                currentStepT = currentStepT,
+                                liveCutterHud = liveCutterHud,
+                                playbackBridge = viewModel.playbackBridge,
+                                isPlaying = isPlaying,
                                 gridSizeMm = settings.voxelXy,
                                 cameraState = cameraState,
                                 showToolpath = settings.showToolpath,
@@ -576,7 +590,9 @@ fun MainScreen(viewModel: MainViewModel) {
                                 },
                                 onImportFunctions = onImportFunctionsPick,
                                 onExportFunction = onExportFunctionPick,
-                                onExportLibrary = onExportLibraryPick
+                                onExportLibrary = onExportLibraryPick,
+                                onEditPreamble = { showPreambleDialog = true },
+                                onEditPostamble = { showPostambleDialog = true }
                             )
                         }
                     }
@@ -872,6 +888,46 @@ fun MainScreen(viewModel: MainViewModel) {
             }
         )
     }
+
+    // Preamble Editor Dialog
+    if (showPreambleDialog) {
+        AffixEditorDialog(
+            title = "Начало программы",
+            subtitle = "Команды, добавляемые перед основным G-кодом (Preamble)",
+            initialCommands = preamble,
+            defaultCommands = MainViewModel.defaultPreambleCommands(),
+            functions = functions,
+            knownVariables = evaluatedVars,
+            projectVariables = variables,
+            projectCommands = commands,
+            onDismiss = { showPreambleDialog = false },
+            onConfirm = { updated ->
+                viewModel.updatePreamble(updated)
+                showPreambleDialog = false
+                Toast.makeText(context, "Начало программы обновлено (${updated.size} ком.)", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    // Postamble Editor Dialog
+    if (showPostambleDialog) {
+        AffixEditorDialog(
+            title = "Конец программы",
+            subtitle = "Команды, добавляемые после основного G-кода (Postamble)",
+            initialCommands = postamble,
+            defaultCommands = MainViewModel.defaultPostambleCommands(),
+            functions = functions,
+            knownVariables = evaluatedVars,
+            projectVariables = variables,
+            projectCommands = commands,
+            onDismiss = { showPostambleDialog = false },
+            onConfirm = { updated ->
+                viewModel.updatePostamble(updated)
+                showPostambleDialog = false
+                Toast.makeText(context, "Конец программы обновлён (${updated.size} ком.)", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
 }
 
 @Composable
@@ -962,7 +1018,9 @@ private fun WorkTabContent(
     onLoadFunctionToEditor: (FunctionDef) -> Unit = {},
     onImportFunctions: () -> Unit = {},
     onExportFunction: (FunctionDef) -> Unit = {},
-    onExportLibrary: () -> Unit = {}
+    onExportLibrary: () -> Unit = {},
+    onEditPreamble: () -> Unit = {},
+    onEditPostamble: () -> Unit = {}
 ) {
     val commands by viewModel.commands.collectAsState()
     val selectedIndex by viewModel.selectedCommandIndex.collectAsState()
@@ -1095,8 +1153,8 @@ private fun WorkTabContent(
                 onImportFunctions = onImportFunctions,
                 onExportFunction = onExportFunction,
                 onExportLibrary = onExportLibrary,
-                onEditPreamble = {},
-                onEditPostamble = {},
+                onEditPreamble = onEditPreamble,
+                onEditPostamble = onEditPostamble,
                 onUpdateSettings = { viewModel.updateSettings(it) },
                 initialSubSection = moreInitialSubSection
             )

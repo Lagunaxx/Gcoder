@@ -1,5 +1,6 @@
 package com.example.sim
 
+import com.example.model.Segment
 import kotlin.math.*
 
 /**
@@ -43,6 +44,36 @@ class HeightMap(
     var version: Long = 0L
         private set
 
+    data class DirtyRect(val minIx: Int, val maxIx: Int, val minIy: Int, val maxIy: Int)
+
+    private var dirtyMinIx = Int.MAX_VALUE
+    private var dirtyMaxIx = -1
+    private var dirtyMinIy = Int.MAX_VALUE
+    private var dirtyMaxIy = -1
+
+    private fun markDirty(ix: Int, iy: Int) {
+        if (ix < dirtyMinIx) dirtyMinIx = ix
+        if (ix > dirtyMaxIx) dirtyMaxIx = ix
+        if (iy < dirtyMinIy) dirtyMinIy = iy
+        if (iy > dirtyMaxIy) dirtyMaxIy = iy
+    }
+
+    fun hasDirty(): Boolean = dirtyMaxIx >= dirtyMinIx
+
+    fun clearDirty() {
+        dirtyMinIx = Int.MAX_VALUE
+        dirtyMaxIx = -1
+        dirtyMinIy = Int.MAX_VALUE
+        dirtyMaxIy = -1
+    }
+
+    fun consumeDirty(): DirtyRect? {
+        if (dirtyMaxIx < dirtyMinIx) return null
+        val rect = DirtyRect(dirtyMinIx, dirtyMaxIx, dirtyMinIy, dirtyMaxIy)
+        clearDirty()
+        return rect
+    }
+
     fun heightAt(ix: Int, iy: Int): Double = heights[ix * ny + iy].toDouble()
 
     fun copy(): HeightMap {
@@ -61,6 +92,7 @@ class HeightMap(
             removedVolume = newRemovedVolume
             minZ = newMinZ
             version++
+            clearDirty()
         }
     }
 
@@ -76,6 +108,7 @@ class HeightMap(
         target.removedVolume = this.removedVolume
         target.minZ = this.minZ
         target.version = this.version
+        target.clearDirty()
         return target
     }
 
@@ -112,6 +145,7 @@ class HeightMap(
                         removedVolume += (old - targetZ) * cellArea
                         heights[cellIdx] = targetZ
                         if (targetZ < minZ) minZ = targetZ.toDouble()
+                        markDirty(ix, iy)
                         changed = true
                     }
                 }
@@ -196,6 +230,7 @@ class HeightMap(
                     removedVolume += (old - targetZ) * cellArea
                     heights[cellIdx] = targetZ
                     if (targetZ < minZ) minZ = targetZ.toDouble()
+                    markDirty(ix, iy)
                     changed = true
                 }
             }
@@ -218,18 +253,33 @@ class HeightMap(
         } else {
             while (da < 0) da += 2.0 * Math.PI
         }
-        val absDa = abs(da)
-        // Choose chord error <= 0.25 * dx (min 0.05 mm) for crisp circular arcs without wasted segments
+        cutArcSweep(cx, cy, r, a0, da, z0, z1, radius)
+    }
+
+    /**
+     * Sweeps an arc with an explicit signed sweep angle [daSweep] (negative = CW, positive = CCW).
+     * Safe for arbitrarily small incremental playback slices without wrapping ±2π.
+     */
+    fun cutArcSweep(cx: Double, cy: Double, r: Double, a0: Double, daSweep: Double, z0: Double, z1: Double, radius: Double) {
+        if (radius <= 0.0 || r <= 1e-6) {
+            cutDisc(cx, cy, min(z0, z1), radius)
+            return
+        }
+        val absDa = abs(daSweep)
+        if (absDa < 1e-7) {
+            cutDisc(cx + r * cos(a0), cy + r * sin(a0), min(z0, z1), radius)
+            return
+        }
         val maxSag = max(min(dx, dy) * 0.25, 0.05)
         val maxAngle = if (r > maxSag) 2.0 * acos((1.0 - maxSag / r).coerceIn(-1.0, 1.0)) else 0.25
-        val n = max(4, min(180, ceil(absDa / max(maxAngle, 0.035)).toInt()))
+        val n = max(1, min(180, ceil(absDa / max(maxAngle, 0.035)).toInt()))
 
         var prevX = cx + r * cos(a0)
         var prevY = cy + r * sin(a0)
         var prevZ = z0
         for (i in 1..n) {
             val t = i.toDouble() / n
-            val a = a0 + da * t
+            val a = a0 + daSweep * t
             val curX = cx + r * cos(a)
             val curY = cy + r * sin(a)
             val curZ = z0 + (z1 - z0) * t
@@ -242,6 +292,38 @@ class HeightMap(
 
     fun cutDrill(cx: Double, cy: Double, zTopDrill: Double, zBottom: Double, radius: Double) {
         cutDisc(cx, cy, zBottom, radius)
+    }
+
+    /** Cuts only the sub-interval [t0..t1] (0..1) of [seg] if it is a valid active cutting move. */
+    fun cutSegmentSlice(seg: Segment, t0: Double, t1: Double) {
+        if (seg.collision || !seg.spindleOn || seg.probe || seg.rapid) return
+        val u0 = t0.coerceIn(0.0, 1.0)
+        val u1 = t1.coerceIn(0.0, 1.0)
+        if (u1 <= u0) return
+        val radius = seg.toolD * 0.5
+        if (radius <= 0.0) return
+
+        val z0 = seg.z0 + (seg.z1 - seg.z0) * u0
+        val z1 = seg.z0 + (seg.z1 - seg.z0) * u1
+        when {
+            seg.drill -> cutDisc(seg.x1, seg.y1, min(z0, z1), radius)
+            seg.arc -> {
+                val info = seg.arcAngles()
+                if (info != null) {
+                    val (r, a0, da) = info
+                    cutArcSweep(seg.cx, seg.cy, r, a0 + da * u0, da * (u1 - u0), z0, z1, radius)
+                } else {
+                    val p0 = seg.pointAt(u0)
+                    val p1 = seg.pointAt(u1)
+                    cutLine(p0.first, p0.second, p0.third, p1.first, p1.second, p1.third, radius)
+                }
+            }
+            else -> {
+                val p0 = seg.pointAt(u0)
+                val p1 = seg.pointAt(u1)
+                cutLine(p0.first, p0.second, p0.third, p1.first, p1.second, p1.third, radius)
+            }
+        }
     }
 
     fun maxHeightInDisc(cx: Double, cy: Double, radius: Double): Double {

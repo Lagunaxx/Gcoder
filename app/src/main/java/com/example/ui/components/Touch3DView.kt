@@ -34,6 +34,11 @@ import com.example.model.Stock
 import com.example.sim.HeightMap
 import com.example.ui.components.gl.CncGLRenderer
 import com.example.ui.components.gl.CncMeshBuilder
+import com.example.ui.components.gl.CncPlaybackBridge
+import com.example.ui.components.gl.CutterPose
+import com.example.ui.components.gl.LiveCutterHud
+import com.example.ui.components.gl.WorkpieceMesh
+import com.example.ui.components.gl.WorkpiecePatch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.*
@@ -91,6 +96,10 @@ fun Touch3DView(
     bounds: Bounds3D,
     heightMap: HeightMap?,
     currentStepIndex: Int,
+    currentStepT: Double = 1.0,
+    liveCutterHud: LiveCutterHud? = null,
+    playbackBridge: CncPlaybackBridge? = null,
+    isPlaying: Boolean = false,
     gridSizeMm: Double = 1.5,
     cameraState: Camera3DState = rememberCamera3DState(),
     showToolpath: Boolean = true,
@@ -149,6 +158,35 @@ fun Touch3DView(
         }
     }
 
+    // Attach zero-recomposition live playback bridge directly to the GL renderer
+    DisposableEffect(playbackBridge, renderer, glView) {
+        val bridge = playbackBridge
+        if (bridge != null) {
+            val l = object : CncPlaybackBridge.Listener {
+                override fun onBaseWorkpiece(mesh: WorkpieceMesh, pose: CutterPose) {
+                    renderer.submitWorkpieceAndCutter(mesh, pose)
+                    glView?.requestRender()
+                }
+
+                override fun onPatchAndCutter(patch: WorkpiecePatch?, pose: CutterPose) {
+                    renderer.submitWorkpiecePatchAndCutter(patch, pose)
+                    glView?.requestRender()
+                }
+
+                override fun onCutterOnly(pose: CutterPose) {
+                    renderer.submitCutterPose(pose)
+                    glView?.requestRender()
+                }
+            }
+            bridge.listener = l
+            onDispose {
+                if (bridge.listener === l) bridge.listener = null
+            }
+        } else {
+            onDispose {}
+        }
+    }
+
     // Push lightweight camera & display uniforms straight to renderer synchronously
     val activeLimit = if (segments.isNotEmpty() && currentStepIndex in segments.indices) {
         currentStepIndex
@@ -160,6 +198,8 @@ fun Touch3DView(
     val latestState by rememberUpdatedState(
         Triple(effectiveBounds, activeLimit, activeSeg)
     )
+    val latestStepT by rememberUpdatedState(currentStepT)
+    val latestIsPlaying by rememberUpdatedState(isPlaying)
     val latestShowToolpath by rememberUpdatedState(showToolpath)
     val latestShowMaterial by rememberUpdatedState(showMaterial)
     val latestShadingMode by rememberUpdatedState(shadingMode)
@@ -177,16 +217,24 @@ fun Touch3DView(
         renderer.showMaterial = latestShowMaterial
         renderer.shadingMode = latestShadingMode
         renderer.transparency = latestTransparency
-        renderer.activeStepIndex = curLimit
         renderer.sceneBounds = curBounds
-        if (curSeg != null && curShowToolpath) {
-            renderer.hasCutter = true
-            renderer.cutterX = curSeg.x1.toFloat()
-            renderer.cutterY = curSeg.y1.toFloat()
-            renderer.cutterZ = curSeg.z1.toFloat()
-            renderer.cutterRadius = (curSeg.toolD * 0.5).toFloat().coerceAtLeast(0.4f)
-            renderer.cutterHeight = 12f
-        } else {
+
+        val bridgeDriving = (playbackBridge?.isDrivingWorkpiece == true)
+        if (!latestIsPlaying && !bridgeDriving) {
+            renderer.activeStepIndex = curLimit
+            renderer.activeStepT = latestStepT.toFloat().coerceIn(0f, 1f)
+            if (curSeg != null && curShowToolpath) {
+                val (px, py, pz) = curSeg.pointAt(latestStepT)
+                renderer.hasCutter = true
+                renderer.cutterX = px.toFloat()
+                renderer.cutterY = py.toFloat()
+                renderer.cutterZ = pz.toFloat()
+                renderer.cutterRadius = (curSeg.toolD * 0.5).toFloat().coerceAtLeast(0.4f)
+                renderer.cutterHeight = 12f
+            } else {
+                renderer.hasCutter = false
+            }
+        } else if (!curShowToolpath) {
             renderer.hasCutter = false
         }
         view?.requestRender()
@@ -212,7 +260,7 @@ fun Touch3DView(
     }
 
     // Observe playback step and display setting changes and redraw immediately
-    LaunchedEffect(activeLimit, activeSeg, effectiveBounds, showToolpath, showMaterial, shadingMode, transparency, glView) {
+    LaunchedEffect(activeLimit, activeSeg, currentStepT, isPlaying, effectiveBounds, showToolpath, showMaterial, shadingMode, transparency, glView) {
         syncRendererAndRender()
     }
 
@@ -263,6 +311,8 @@ fun Touch3DView(
     }
     LaunchedEffect(meshChannel) {
         for (ignored in meshChannel) {
+            // Skip full workpiece rebuild while live dirty-patch playback is owning the VBOs
+            if (playbackBridge?.isDrivingWorkpiece == true) continue
             val hm = latestHeightMap
             val ver = latestHmVersion
             val st = latestStock
@@ -285,8 +335,10 @@ fun Touch3DView(
                         includeWireframe = wire
                     )
                 }
-                renderer.submitWorkpiece(mesh)
-                syncRendererAndRender()
+                if (playbackBridge?.isDrivingWorkpiece != true) {
+                    renderer.submitWorkpiece(mesh)
+                    syncRendererAndRender()
+                }
             } finally {
                 isBuildingMesh = false
             }
@@ -657,9 +709,37 @@ fun Touch3DView(
             color = Color(0xB30F172A)
         ) {
             Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
-                if (activeSeg != null) {
+                if (liveCutterHud != null) {
+                    val modeTag = when {
+                        liveCutterHud.isRapid -> "G0"
+                        liveCutterHud.isDrill -> "G81"
+                        else -> "G1"
+                    }
                     Text(
-                        text = "X: %6.2f  Y: %6.2f  Z: %6.2f".format(activeSeg.x1, activeSeg.y1, activeSeg.z1),
+                        text = "X: %6.2f  Y: %6.2f  Z: %6.2f".format(liveCutterHud.x, liveCutterHud.y, liveCutterHud.z),
+                        color = Color(0xFFF1F5F9),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    val meshTag = if (heightMap != null) {
+                        val eng = if (usedGpu) "GPU" else "CPU"
+                        " • $eng ${heightMap.nx}×${heightMap.ny}"
+                    } else ""
+                    Text(
+                        text = "Фреза: D%.1f • %s F%.0f%s".format(
+                            liveCutterHud.toolD,
+                            modeTag,
+                            liveCutterHud.feedMmPerMin,
+                            meshTag
+                        ),
+                        color = if (liveCutterHud.isRapid) Color(0xFF38BDF8) else Color(0xFF4ADE80),
+                        fontSize = 10.sp
+                    )
+                } else if (activeSeg != null) {
+                    val (px, py, pz) = activeSeg.pointAt(currentStepT)
+                    Text(
+                        text = "X: %6.2f  Y: %6.2f  Z: %6.2f".format(px, py, pz),
                         color = Color(0xFFF1F5F9),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
@@ -671,10 +751,12 @@ fun Touch3DView(
                         val timeTag = if (computeTimeMs > 0L) " • ${computeTimeMs}мс" else ""
                         " • $eng ${heightMap.nx}×${heightMap.ny} (${trisK}к)$timeTag"
                     } else ""
+                    val fVal = activeSeg.effectiveFeedMmPerMin()
                     Text(
-                        text = "Фреза: D%.1f мм • %s%s".format(
+                        text = "Фреза: D%.1f мм • %s F%.0f%s".format(
                             activeSeg.toolD,
-                            if (activeSeg.rapid) "G0" else "G1",
+                            if (activeSeg.rapid) "G0" else if (activeSeg.drill) "G81" else "G1",
+                            fVal,
                             if (isBuildingMesh) " • Расчёт..." else meshTag
                         ),
                         color = if (activeSeg.rapid) Color(0xFF38BDF8) else Color(0xFF4ADE80),

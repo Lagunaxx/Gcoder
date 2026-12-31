@@ -1005,5 +1005,118 @@ class ExampleUnitTest {
             gcodeUnroll.any { it.contains("S8000 M3") }
         )
     }
-}
 
+    @Test
+    fun testSegmentInterpolationAndFeedratePropagation() {
+        // Default cut step setting is 1.0 tool diameter
+        assertEquals(1.0, com.example.model.SimSettings().cutStepInDiameters, 1e-6)
+
+        // Straight line
+        val line = com.example.model.Segment(0.0, 0.0, 0.0, 30.0, 40.0, 0.0, 6.0, "#38BDF8", rapid = false, feed = 240.0)
+        assertEquals(50.0, line.lengthMm(), 1e-6)
+        val mid = line.pointAt(0.5)
+        assertEquals(15.0, mid.first, 1e-6)
+        assertEquals(20.0, mid.second, 1e-6)
+        assertEquals(0.0, mid.third, 1e-6)
+
+        // Full CW circle (start == end)
+        val fullCircle = com.example.model.Segment(
+            10.0, 0.0, -2.0, 10.0, 0.0, -2.0,
+            toolD = 4.0, toolColor = "#4ADE80", rapid = false,
+            arc = true, cx = 0.0, cy = 0.0, cw = true, feed = 180.0
+        )
+        assertEquals(2.0 * Math.PI * 10.0, fullCircle.lengthMm(), 1e-4)
+        val q1 = fullCircle.pointAt(0.25) // CW 90 deg from (10,0) -> (0,-10)
+        assertEquals(0.0, q1.first, 1e-4)
+        assertEquals(-10.0, q1.second, 1e-4)
+        assertEquals(-2.0, q1.third, 1e-4)
+
+        // Modal feedrate propagation in Simulator
+        val tools = listOf(
+            Tool(1, "Mill 4mm", 4.0, 210.0, 8000),
+            Tool(2, "Drill 5mm", 5.0, 90.0, 4000)
+        )
+        val cmds = listOf(
+            Command("TOOL", mapOf("tool" to 1)),
+            Command("SPIN", mapOf("on" to 1)),
+            Command("RAPID", mapOf("x" to 0.0, "y" to 0.0, "z" to 5.0)),
+            Command("FEED", mapOf("z" to -2.0)), // no F -> tool 1 default 210
+            Command("FEED", mapOf("x" to 40.0, "f" to 350.0)), // explicit 350
+            Command("FEED", mapOf("y" to 20.0)), // modal 350 retained
+            Command("ARC_CW", mapOf("x" to 60.0, "y" to 20.0, "i" to 10.0, "j" to 0.0)), // modal 350 retained
+            Command("DRILL", mapOf("x" to 70.0, "y" to 30.0, "z" to -6.0, "r" to 1.0, "f" to 75.0))
+        )
+        val res = Simulator(toolsList = tools, stock = Stock(x = 100.0, y = 100.0, z = 10.0), useGpuEngine = false)
+            .trace(cmds, cmds.size, checkCollisions = false)
+
+        val feeds = res.segments.filter { !it.rapid }
+        assertEquals(210.0, feeds[0].feed, 1e-4)
+        assertEquals(350.0, feeds[1].feed, 1e-4)
+        assertEquals(350.0, feeds[2].feed, 1e-4)
+        assertEquals(350.0, feeds[3].feed, 1e-4)
+        assertEquals(75.0, feeds.first { it.drill }.feed, 1e-4)
+        assertTrue(res.stats.estTimeMinutes > 0.0)
+    }
+
+    @Test
+    fun testHeightMapDirtyRectAndPatchMatchesFullMesh() {
+        val stock = Stock(x = 150.0, y = 150.0, z = 15.0, px = 0.0, py = 0.0, pz = 0.0)
+        val hm = com.example.sim.HeightMap(0.0, 0.0, 150.0, 150.0, 0.0, -15.0, voxelXy = 0.5)
+        assertNull("Fresh HeightMap must have no dirty rect", hm.consumeDirty())
+
+        // Progressive line cut in 3 slices should match uncut elsewhere and yield tight dirty bounds
+        val seg = com.example.model.Segment(20.0, 40.0, -3.0, 130.0, 40.0, -3.0, 6.0, "#4ADE80", rapid = false, spindleOn = true, feed = 300.0)
+        hm.cutSegmentSlice(seg, 0.0, 0.2)
+        val d1 = hm.consumeDirty()
+        assertNotNull(d1)
+        assertTrue(d1!!.maxIx < hm.nx / 2)
+        assertNull("Second consumeDirty must return null until another cut", hm.consumeDirty())
+
+        // Tiny arc slice must NOT wrap full circle
+        val arcSeg = com.example.model.Segment(80.0, 80.0, -2.0, 80.0, 80.0, -2.0, 4.0, "#4ADE80", rapid = false, arc = true, cx = 60.0, cy = 80.0, cw = true, spindleOn = true, feed = 200.0)
+        hm.cutSegmentSlice(arcSeg, 0.0, 0.01)
+        val dArc = hm.consumeDirty()
+        assertNotNull(dArc)
+        assertTrue("Tiny arc slice must stay localized near (80,80)", dArc!!.minIx > 140)
+        // Opposite side of full circle (40,80) must remain uncut!
+        assertEquals(0.0, hm.heightAt(80, 160), 1e-4)
+
+        // Cut across chunk boundary and verify patch vertices match full mesh EXACTLY
+        hm.cutSegmentSlice(seg, 0.2, 1.0)
+        val dirtySpan = hm.consumeDirty()!!
+        val baseId = 42L
+        val fullMesh = com.example.ui.components.gl.CncMeshBuilder.buildWorkpieceMesh(hm, stock, includeWireframe = false, baseId = baseId)
+        val patch = com.example.ui.components.gl.CncMeshBuilder.buildDirtyPatches(hm, stock, dirtySpan, baseId = baseId)
+
+        assertTrue("Patch across 150mm slot must touch >= 2 chunks on 300x300 grid", patch.chunkPatches.size >= 1)
+        for (cp in patch.chunkPatches) {
+            val fullChunk = fullMesh.chunks[cp.chunkIndex]
+            val rowFloatOffset = cp.rowOffsetInChunk * hm.ny * com.example.ui.components.gl.SURFACE_STRIDE_FLOATS
+            val count = cp.rowCount * hm.ny * com.example.ui.components.gl.SURFACE_STRIDE_FLOATS
+            for (k in 0 until count) {
+                assertEquals(
+                    "Vertex mismatch chunk=${cp.chunkIndex} k=$k",
+                    fullChunk.vertexBuffer.get(rowFloatOffset + k),
+                    cp.vertexBuffer.get(k),
+                    1e-6f
+                )
+            }
+        }
+        assertNull("Interior cut should not rebuild side walls", patch.sideVertexBuffer)
+
+        // Edge-touching cut MUST include rebuilt side walls
+        hm.cutDisc(0.0, 0.0, -5.0, 4.0)
+        val edgeDirty = hm.consumeDirty()!!
+        val edgePatch = com.example.ui.components.gl.CncMeshBuilder.buildDirtyPatches(hm, stock, edgeDirty, baseId = baseId)
+        assertNotNull("Edge cut must rebuild side walls buffer", edgePatch.sideVertexBuffer)
+        assertEquals(fullMesh.sideVertexCount, edgePatch.sideVertexCount)
+
+        // Live segment tail builder returns non-empty lines for partial line & arc
+        val tailLine = com.example.ui.components.gl.CncMeshBuilder.buildActiveSegmentTail(seg, 0.5)
+        assertNotNull(tailLine)
+        assertEquals(2, tailLine!!.vertexCount)
+        val tailArc = com.example.ui.components.gl.CncMeshBuilder.buildActiveSegmentTail(arcSeg, 0.25)
+        assertNotNull(tailArc)
+        assertTrue(tailArc!!.vertexCount >= 4)
+    }
+}

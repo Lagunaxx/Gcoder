@@ -389,14 +389,21 @@ fun MoreTab(
                 }
                 3 -> {
                     // Preamble / Postamble
-                    Column(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                    ) {
                         Text("Начало и Конец программы", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                         Spacer(modifier = Modifier.height(10.dp))
 
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = Color(0xFF1E293B),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("edit_preamble_card")
+                                .clickable { onEditPreamble() }
                         ) {
                             Column(modifier = Modifier.padding(12.dp)) {
                                 Row(
@@ -405,13 +412,16 @@ fun MoreTab(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text("Начало программы (Preamble):", color = Color(0xFF38BDF8), fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                    IconButton(onClick = onEditPreamble, modifier = Modifier.size(32.dp)) {
-                                        Icon(Icons.Default.Edit, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(16.dp))
+                                    IconButton(
+                                        onClick = onEditPreamble,
+                                        modifier = Modifier.testTag("edit_preamble_button")
+                                    ) {
+                                        Icon(Icons.Default.Edit, contentDescription = "Редактировать начало программы", tint = Color(0xFF38BDF8), modifier = Modifier.size(18.dp))
                                     }
                                 }
                                 Text(
-                                    text = if (preamble.isEmpty()) "Команды по умолчанию (G21, G90, G17)" else preamble.joinToString(", ") { it.mnemonic },
-                                    color = Color(0xFFCBD5E1),
+                                    text = if (preamble.isEmpty()) "Список пуст (нажмите для редактирования)" else preamble.joinToString("\n") { "• ${it.toPseudo()}" },
+                                    color = if (preamble.isEmpty()) Color(0xFF64748B) else Color(0xFFCBD5E1),
                                     fontSize = 12.sp,
                                     fontFamily = FontFamily.Monospace
                                 )
@@ -423,7 +433,10 @@ fun MoreTab(
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = Color(0xFF1E293B),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("edit_postamble_card")
+                                .clickable { onEditPostamble() }
                         ) {
                             Column(modifier = Modifier.padding(12.dp)) {
                                 Row(
@@ -432,13 +445,16 @@ fun MoreTab(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text("Конец программы (Postamble):", color = Color(0xFF38BDF8), fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                    IconButton(onClick = onEditPostamble, modifier = Modifier.size(32.dp)) {
-                                        Icon(Icons.Default.Edit, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(16.dp))
+                                    IconButton(
+                                        onClick = onEditPostamble,
+                                        modifier = Modifier.testTag("edit_postamble_button")
+                                    ) {
+                                        Icon(Icons.Default.Edit, contentDescription = "Редактировать конец программы", tint = Color(0xFF38BDF8), modifier = Modifier.size(18.dp))
                                     }
                                 }
                                 Text(
-                                    text = if (postamble.isEmpty()) "Останов шпинделя (M5), СОЖ (M9), отвод и конец (M30)" else postamble.joinToString(", ") { it.mnemonic },
-                                    color = Color(0xFFCBD5E1),
+                                    text = if (postamble.isEmpty()) "Список пуст (нажмите для редактирования)" else postamble.joinToString("\n") { "• ${it.toPseudo()}" },
+                                    color = if (postamble.isEmpty()) Color(0xFF64748B) else Color(0xFFCBD5E1),
                                     fontSize = 12.sp,
                                     fontFamily = FontFamily.Monospace
                                 )
@@ -628,6 +644,101 @@ fun MoreTab(
                                     fontSize = 11.sp,
                                     lineHeight = 15.sp,
                                     modifier = Modifier.padding(top = 4.dp)
+                                )
+
+                                Spacer(modifier = Modifier.height(12.dp))
+                                Text("Периодичность прорисовки среза (в диаметрах фрезы):", color = Color(0xFF38BDF8), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Spacer(modifier = Modifier.height(4.dp))
+                                var cutStepInputText by remember(settings.cutStepInDiameters) {
+                                    mutableStateOf(String.format(Locale.US, "%.2f", settings.cutStepInDiameters).trimEnd('0').trimEnd('.'))
+                                }
+                                val cutStepEval = remember(cutStepInputText, evaluatedVars) {
+                                    val t = cutStepInputText.trim()
+                                    if (t.isEmpty()) Triple(null, null, false)
+                                    else {
+                                        val fe = FormulaEval(evaluatedVars)
+                                        val v = fe.resolveNumber(t)
+                                        Triple(if (fe.lastError == null) v else null, fe.lastError, !FormulaEval.isPlainNumberLiteral(t))
+                                    }
+                                }
+                                val parsedCutStep = cutStepEval.first
+                                val cutStepError = cutStepEval.second
+                                val isCutStepExpr = cutStepEval.third
+                                val isCutStepValid = parsedCutStep != null && cutStepError == null && parsedCutStep in 0.1..10.0
+
+                                AutocompleteOutlinedTextField(
+                                    value = cutStepInputText,
+                                    onValueChange = {
+                                        cutStepInputText = it
+                                        val fe = FormulaEval(evaluatedVars)
+                                        val p = fe.resolveNumber(it)
+                                        if (it.isNotBlank() && fe.lastError == null && p in 0.1..10.0) {
+                                            onUpdateSettings(settings.copy(cutStepInDiameters = p))
+                                        }
+                                    },
+                                    suggestions = gridSuggestions,
+                                    mode = AutocompleteMode.EXPRESSION,
+                                    label = { Text("Шаг прорисовки (D)") },
+                                    placeholder = { Text("по умолчанию: 1") },
+                                    isError = !isCutStepValid && cutStepInputText.isNotBlank(),
+                                    supportingText = when {
+                                        cutStepError != null && cutStepInputText.isNotBlank() -> {
+                                            { Text(cutStepError, color = Color(0xFFEF4444), fontSize = 10.sp) }
+                                        }
+                                        !isCutStepValid && cutStepInputText.isNotBlank() -> {
+                                            { Text("Диапазон: 0.1..10.0 D", color = Color(0xFFEF4444), fontSize = 10.sp) }
+                                        }
+                                        isCutStepValid && isCutStepExpr && parsedCutStep != null -> {
+                                            {
+                                                Text(
+                                                    "= ${FormulaEval.formatCleanNumber(parsedCutStep)} D",
+                                                    color = Color(0xFF34D399),
+                                                    fontSize = 10.sp,
+                                                    fontFamily = FontFamily.Monospace
+                                                )
+                                            }
+                                        }
+                                        else -> null
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    fieldModifier = Modifier.testTag("settings_cut_step_input"),
+                                    popupTestTag = "settings_cut_step_popup"
+                                )
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    val presets = listOf(0.25 to "0.25D", 0.5 to "0.5D", 1.0 to "1D", 2.0 to "2D")
+                                    for ((valD, label) in presets) {
+                                        val isSel = kotlin.math.abs(settings.cutStepInDiameters - valD) < 0.01
+                                        FilterChip(
+                                            selected = isSel,
+                                            onClick = {
+                                                cutStepInputText = String.format(Locale.US, "%.2f", valD).trimEnd('0').trimEnd('.')
+                                                onUpdateSettings(settings.copy(cutStepInDiameters = valD))
+                                            },
+                                            label = { Text(label, fontSize = 11.sp) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = Color(0xFF0284C7),
+                                                selectedLabelColor = Color.White
+                                            ),
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("settings_cut_step_preset_${label.replace('.', '_')}")
+                                        )
+                                    }
+                                }
+
+                                Text(
+                                    text = "По умолчанию 1 диаметр инструмента. Меньше — чаще обновляется срез при движении фрезы, больше — меньше нагрузка.",
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                    modifier = Modifier.padding(top = 2.dp)
                                 )
 
                                 Spacer(modifier = Modifier.height(6.dp))
